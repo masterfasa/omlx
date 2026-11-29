@@ -367,3 +367,25 @@ def test_glm_ids_are_the_generation_ids(case):
     prepared = engine.prepare_chat_prompt(messages, tools, kwargs, partial)
 
     assert list(prepared[1]) == expected
+
+
+
+def test_prepare_chat_prompt_text_only_uses_prefix_token_cache_on_long_prompt():
+    from omlx.utils.prefix_tokens import MIN_CHARS
+
+    class _StubPrefixTokens:
+        def __init__(self):
+            self.calls = []
+
+        def encode(self, text):
+            self.calls.append(len(text))
+            return [101, 102, 103]
+
+    engine = _engine("qwen3_5")
+    stub = _StubPrefixTokens()
+    engine._prefix_tokens = stub
+    long_text = "x" * (MIN_CHARS + 64)
+    messages = [{"role": "user", "content": long_text}]
+    prepared = engine.prepare_chat_prompt(messages)
+    assert stub.calls and stub.calls[0] >= MIN_CHARS
+    assert prepared[1] == [101, 102, 103]

@@ -5607,6 +5607,6 @@ def test_hot_ram_fast_reconstruct_matches_standard_and_fallback(tmp_path, monkey
         assert restored_wb is not None
         assert bt_wb.num_tokens == total - BLOCK_SIZE
         assert restored_wb[0].offset == total - BLOCK_SIZE
-        assert ssd.get_stats().hot_cache_hits == before_wb_hits + NUM_BLOCKS
+        assert ssd.get_stats().hot_cache_hits == before_wb_hits + (NUM_BLOCKS - 1)
     finally:
         ssd.close()

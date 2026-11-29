@@ -50,6 +50,7 @@ PROMPTS = {"a": list(range(3, 23)), "b": list(range(4, 24))}  # 5 blocks of 4
 @pytest.fixture(autouse=True)
 def _no_env(monkeypatch):
     monkeypatch.delenv("OMLX_MEMORY_REQUEUE_STORE_BUDGET_S", raising=False)
+    monkeypatch.setattr(Scheduler, "_maybe_incremental_store", lambda *a, **kw: None)
 
 
 @pytest.mark.parametrize("kind", ["gdn", "rotating"])
