@@ -30,9 +30,11 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...custom_kernels import nax_skinny_qmm
+from ...custom_kernels.nax import is_nax_available
 from .. import row_exact_gemv
 from ..moe_verify_gather import pair_order
-from ..qwen35_verify_qmm import is_row_exact_armed
+from ..qwen35_verify_qmm import is_row_exact_armed, row_exact_armed, verify_qmm_armed
 from . import cache as windows
 from . import expert_mma, fused, kernels, loopcd, verify_experts
 from .loader import sanitize_weights
@@ -618,8 +620,9 @@ def _mix_messages_normed(
     if norm_w is None or not kernels.loop_messages_supported(mixed, messages):
         return None
     hidden = mixed.shape[-1]
-    rows = mixed.shape[0] * mixed.shape[1]
-    if bf16_weights is not None and rows <= _COMPILED_MAX_TOKENS:
+    # Per-row kernels for decode and verify rows: the matmuls below switch
+    # kernels with the row count, so a verify would round apart from decode.
+    if bf16_weights is not None and mixed.shape[1] <= _COMPILED_MAX_TOKENS:
         down_t, gf_t = bf16_weights
         low = kernels.loop_message_down_bf16(mixed, messages, down_t, m0)
         gates = kernels.loop_message_gates_bf16(low, gf_t)
@@ -654,10 +657,10 @@ def _dense(weight: mx.array, x: mx.array) -> mx.array:
 
 def _linear(proj: nn.Module, x: mx.array) -> mx.array:
     """``proj(x)`` for the bias-free projections; a plain Linear goes through
-    ``_dense`` (QuantizedLinear has its own row-exact patch)."""
+    ``_dense``, a QuantizedLinear through ``_rows_linear``."""
     if type(proj) is nn.Linear:
         return _dense(proj.weight, x)
-    return proj(x)
+    return _rows_linear(proj, x)
 
 
 def _project_slice(
@@ -665,8 +668,48 @@ def _project_slice(
 ) -> mx.array:
     """Output rows ``[start:end]`` of a bias-free Linear or QuantizedLinear."""
     if type(proj) is nn.QuantizedLinear:
-        return _row_slice(proj, start, end)(x)
+        return _rows_linear(_row_slice(proj, start, end), x)
     return _dense(proj.weight[start:end], x)
+
+
+def _rows_linear(proj: nn.Module, x: mx.array) -> mx.array:
+    """``proj(x)``. Decode and verify rows (row-exact armed) of an affine
+    group-64 QuantizedLinear run the tensor-unit skinny kernel, whose K split
+    depends on the shape only, so a row has the same bits at every batch size
+    and block length."""
+    k = x.shape[-1]
+    if not (
+        type(proj) is nn.QuantizedLinear
+        and is_row_exact_armed()
+        and is_nax_available()
+        and proj.mode == "affine"
+        and proj.bits in nax_skinny_qmm.BITS
+        and proj.group_size == 64
+        and proj.get("biases") is not None
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and proj.scales.dtype == x.dtype
+        and k % 64 == 0
+        and proj.weight.shape[0] >= 1024
+    ):
+        return proj(x)
+    lead = x.shape[:-1]
+    flat = x.reshape(-1, k)
+    n = proj.weight.shape[0]
+    step = nax_skinny_qmm.MAX_ROWS
+    parts = [
+        nax_skinny_qmm.skinny_qmm(
+            flat[start : start + step],
+            proj.weight,
+            proj.scales,
+            proj.biases,
+            k,
+            n,
+            bits=proj.bits,
+        )
+        for start in range(0, flat.shape[0], step)
+    ]
+    y = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+    return y.reshape(*lead, -1)
 
 
 def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
@@ -695,6 +738,11 @@ def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
 
 def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
+
+
+def _affine_tails(kv):
+    ends = getattr(kv, "_row_ends", None)
+    return None if ends is None else [kv._phys_end - end for end in ends]
 
 
 def _trim_kv_rows(kv, extra) -> None:
@@ -871,32 +919,60 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = None
+        left_padding = tails = value_codec = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
+            if getattr(kv, "_row_ends", None) is not None and not kernels.q8_decode_ok(
+                q, kv
+            ):
+                kv._align_row_ends()
             k, v = kv.update_and_fetch(k, v)
             left_padding = getattr(kv, "left_padding", None)
             tails = _kv_tails(kv)
+            if not isinstance(k, mx.array):
+                # An affine cache returns rotated codes with one scale per
+                # vector. The query takes the key rotation and the output the
+                # value rotation back; the bias band and sinks do not change.
+                dtype = q.dtype
+                q = kv.key_codec.prepare_queries(q).astype(dtype)
+                if kernels.q8_decode_ok(q, kv):
+                    out = kernels.gqa_flash_decode_attention_q8(
+                        q,
+                        k,
+                        v,
+                        rel,
+                        sink,
+                        scale=self.scale,
+                        window=self.window,
+                        left_padding=left_padding,
+                        tails=_affine_tails(kv),
+                    )
+                    return kv.value_codec._rotate_inverse(out).astype(dtype)
+                k = kv.key_codec.dequantize_rotated(k, dtype)
+                v = kv.value_codec.dequantize_rotated(v, dtype)
+                value_codec = kv.value_codec
         elif state is not None:
             if windows.tails(state) is not None and not kernels.flash_decode_ok(q, k):
                 windows.realign(state)
             k, v, left_padding = windows.append(state, k, v)
             tails = windows.tails(state)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
-        if out is not None:
-            return out
-        return kernels.banded_sink_attention(
-            q,
-            k,
-            v,
-            rel,
-            sink,
-            scale=self.scale,
-            window=self.window,
-            left_padding=left_padding,
-            tails=tails,
-        )
+        if out is None:
+            out = kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+                tails=tails,
+            )
+        if value_codec is not None:
+            out = value_codec._rotate_inverse(out).astype(q.dtype)
+        return out
 
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
@@ -1208,7 +1284,7 @@ class Inkling2Layer(nn.Module):
         if bank is not None:
             _bf16_loop_weights(self)
         compiled = length <= _COMPILED_MAX_TOKENS
-        if compiled and length > 1 and is_row_exact_armed():
+        if compiled and b * length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
         elif compiled:
             pre, post = self._pre_compiled, self._post_compiled
@@ -1375,9 +1451,9 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads the keys and values a cache returns as dense arrays; a
-    # packed (TurboQuant or affine) cache hands back codes it cannot use.
-    dense_kv_attention = True
+    # ``attend`` reads dense keys and values or the rotated codes of an affine
+    # cache, not TurboQuant codes.
+    affine_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
@@ -1525,12 +1601,19 @@ class Model(nn.Module):
         if observe:
             capture_layer_ids = list(drafter.target_layer_ids)
         capture = {int(i): None for i in capture_layer_ids or ()}
-        h = self.model(inputs, cache, input_embeddings, capture=capture)
-        if self.model._reference_visits:
-            reference = capture[loopcd.REFERENCE]
-            logits = self._loopcd_logits(h, reference, inputs, cache)
-        else:
-            logits = self.logits_from_hidden(h)
+        length = (inputs if input_embeddings is None else input_embeddings).shape[1]
+        # Every row of a decode step or an (armed) verify block takes arithmetic
+        # that depends on neither the batch size nor the block length.
+        exact = (
+            length == 1 or (length <= _COMPILED_MAX_TOKENS and verify_qmm_armed())
+        ) and self._omlx_mtp_row_exact_verify
+        with row_exact_armed(exact):
+            h = self.model(inputs, cache, input_embeddings, capture=capture)
+            if self.model._reference_visits:
+                reference = capture[loopcd.REFERENCE]
+                logits = self._loopcd_logits(h, reference, inputs, cache)
+            else:
+                logits = self.logits_from_hidden(h)
         if not capture_layer_ids and not return_hidden:
             return logits
         captures = [capture[int(i)] for i in capture_layer_ids or ()]
@@ -1566,6 +1649,9 @@ class Model(nn.Module):
             if kv is None:
                 if not windows.trim(conv, rejected):
                     return False
+            elif kv.__dict__.get("is_speculating", False):
+                # fused_batch._ragged_trim_rows already trimmed each row.
+                pass
             elif kv.trim(common) != common:
                 return False
             elif any(extra):

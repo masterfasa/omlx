@@ -551,123 +551,164 @@ _LOOP_OUT_SOURCE = """
 # weights are BF16 widened to FP32 at load, so streaming them as BF16 halves
 # controller traffic while keeping FP32 accumulation and one BF16 round.
 # Fusing unit-RMS normalization into the down projection eliminates the
-# separate loop_message_inputs launch and intermediate z buffer, while running
-# one 128-thread threadgroup per (rank, controlled input, row) keeps all GPU
-# cores busy even when n == 1.
+# separate loop_message_inputs launch and intermediate z buffer.
 # Unlike the kernels above, these two do not repeat MLX's reduction order, so
-# their bits differ from the FP32 matmul path. Each row runs on its own, so
-# verify rows keep the bits of serial decode.
+# their bits differ from the FP32 matmul path. A threadgroup serves RB rows
+# (and RPT ranks) with each row's sums in the same order whatever RB and RPT
+# are, so every row has the bits of its serial decode step.
 _LOOP_DOWN_BF16_SOURCE = """
     constexpr uint VECS = H / 4;
     constexpr uint STEPS = (VECS + 127) / 128;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint r = threadgroup_position_in_grid.x;
+    const uint r0 = threadgroup_position_in_grid.x * RPT;
     const uint i = threadgroup_position_in_grid.y;
-    const uint row = threadgroup_position_in_grid.z;
+    const uint row0 = threadgroup_position_in_grid.z * RB;
     const uint rows = (uint)x_shape[0] * (uint)x_shape[1];
     const uint qx = (uint)x_shape[2];
+    const uint nb = min(uint(RB), rows - row0);
 
-    const device float4* xp = (const device float4*)(
-        x + ((size_t)row * qx + (XQ ? i : 0)) * H);
-    const device float4* mp = (const device float4*)(
-        m + ((size_t)row * 4 + M0 + i) * H);
-    const device uint2* dxp = (const device uint2*)(
-        down_t + (((size_t)i * 2 + 0) * R + r) * H);
-    const device uint2* dmp = (const device uint2*)(
-        down_t + (((size_t)i * 2 + 1) * R + r) * H);
+    const device float4* xp[RB];
+    const device float4* mp[RB];
+    threadgroup float sgs[RB * 8];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < RB; ++j) {
+        const uint row = row0 + min(j, nb - 1);
+        xp[j] = (const device float4*)(x + ((size_t)row * qx + (XQ ? i : 0)) * H);
+        mp[j] = (const device float4*)(m + ((size_t)row * 4 + M0 + i) * H);
+        float ax = 0.0f;
+        float am = 0.0f;
+        for (uint s = 0; s < STEPS; ++s) {
+            uint idx = s * 128 + tid;
+            if (idx < VECS) {
+                float4 xw = xp[j][idx];
+                float4 mw = mp[j][idx];
+                ax = fma(xw.x, xw.x, fma(xw.y, xw.y, fma(xw.z, xw.z, fma(xw.w, xw.w, ax))));
+                am = fma(mw.x, mw.x, fma(mw.y, mw.y, fma(mw.z, mw.z, fma(mw.w, mw.w, am))));
+            }
+        }
+        float sx = simd_sum(ax);
+        float sm = simd_sum(am);
+        if (lane == 0) {
+            sgs[j * 8 + sg] = sx;
+            sgs[j * 8 + 4 + sg] = sm;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_x[RB];
+    float inv_m[RB];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < RB; ++j) {
+        const threadgroup float* q = sgs + j * 8;
+        inv_x[j] = metal::rsqrt((q[0] + q[1] + q[2] + q[3]) / float(H) + 1e-6f);
+        inv_m[j] = metal::rsqrt((q[4] + q[5] + q[6] + q[7]) / float(H) + 1e-6f);
+    }
 
-    float4 xv[STEPS];
-    float4 mv[STEPS];
-    float ax = 0.0f;
-    float am = 0.0f;
+    // acc[j][k]: row j, rank k; each sums its products in the order of s.
+    float acc[RB][RPT];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < RB; ++j) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < RPT; ++k) {
+            acc[j][k] = 0.0f;
+        }
+    }
     for (uint s = 0; s < STEPS; ++s) {
         uint idx = s * 128 + tid;
         if (idx < VECS) {
-            float4 xw = xp[idx];
-            float4 mw = mp[idx];
-            xv[s] = xw;
-            mv[s] = mw;
-            ax = fma(xw.x, xw.x, fma(xw.y, xw.y, fma(xw.z, xw.z, fma(xw.w, xw.w, ax))));
-            am = fma(mw.x, mw.x, fma(mw.y, mw.y, fma(mw.z, mw.z, fma(mw.w, mw.w, am))));
+            float4 xn[RB];
+            float4 mn[RB];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < RB; ++j) {
+                float4 xw = xp[j][idx];
+                float4 mw = mp[j][idx];
+                xn[j] = float4(float(bfloat16_t(xw.x * inv_x[j])), float(bfloat16_t(xw.y * inv_x[j])),
+                               float(bfloat16_t(xw.z * inv_x[j])), float(bfloat16_t(xw.w * inv_x[j])));
+                mn[j] = float4(float(bfloat16_t(mw.x * inv_m[j])), float(bfloat16_t(mw.y * inv_m[j])),
+                               float(bfloat16_t(mw.z * inv_m[j])), float(bfloat16_t(mw.w * inv_m[j])));
+            }
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < RPT; ++k) {
+                const size_t r = r0 + k;
+                uint2 dx = ((const device uint2*)(down_t + (((size_t)i * 2 + 0) * R + r) * H))[idx];
+                uint2 dm = ((const device uint2*)(down_t + (((size_t)i * 2 + 1) * R + r) * H))[idx];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < RB; ++j) {
+                    float a = acc[j][k];
+                    a = fma(xn[j].x, as_type<float>(dx.x << 16), a);
+                    a = fma(xn[j].y, as_type<float>(dx.x & 0xFFFF0000u), a);
+                    a = fma(xn[j].z, as_type<float>(dx.y << 16), a);
+                    a = fma(xn[j].w, as_type<float>(dx.y & 0xFFFF0000u), a);
+                    a = fma(mn[j].x, as_type<float>(dm.x << 16), a);
+                    a = fma(mn[j].y, as_type<float>(dm.x & 0xFFFF0000u), a);
+                    a = fma(mn[j].z, as_type<float>(dm.y << 16), a);
+                    a = fma(mn[j].w, as_type<float>(dm.y & 0xFFFF0000u), a);
+                    acc[j][k] = a;
+                }
+            }
         }
     }
-    threadgroup float sgs[8];
-    threadgroup float sgs_a[4];
-    float sx = simd_sum(ax);
-    float sm = simd_sum(am);
-    if (lane == 0) {
-        sgs[sg] = sx;
-        sgs[4 + sg] = sm;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_x = metal::rsqrt((sgs[0] + sgs[1] + sgs[2] + sgs[3]) / float(H) + 1e-6f);
-    const float inv_m = metal::rsqrt((sgs[4] + sgs[5] + sgs[6] + sgs[7]) / float(H) + 1e-6f);
-
-    float acc = 0.0f;
-    for (uint s = 0; s < STEPS; ++s) {
-        uint idx = s * 128 + tid;
-        if (idx < VECS) {
-            float4 xw = xv[s];
-            float4 mw = mv[s];
-            uint2 dx = dxp[idx];
-            uint2 dm = dmp[idx];
-            acc = fma(float(bfloat16_t(xw.x * inv_x)), as_type<float>(dx.x << 16), acc);
-            acc = fma(float(bfloat16_t(xw.y * inv_x)), as_type<float>(dx.x & 0xFFFF0000u), acc);
-            acc = fma(float(bfloat16_t(xw.z * inv_x)), as_type<float>(dx.y << 16), acc);
-            acc = fma(float(bfloat16_t(xw.w * inv_x)), as_type<float>(dx.y & 0xFFFF0000u), acc);
-            acc = fma(float(bfloat16_t(mw.x * inv_m)), as_type<float>(dm.x << 16), acc);
-            acc = fma(float(bfloat16_t(mw.y * inv_m)), as_type<float>(dm.x & 0xFFFF0000u), acc);
-            acc = fma(float(bfloat16_t(mw.z * inv_m)), as_type<float>(dm.y << 16), acc);
-            acc = fma(float(bfloat16_t(mw.w * inv_m)), as_type<float>(dm.y & 0xFFFF0000u), acc);
+    threadgroup float sgs_a[RB * RPT * 4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < RB; ++j) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < RPT; ++k) {
+            float sa = simd_sum(acc[j][k]);
+            if (lane == 0) {
+                sgs_a[(j * RPT + k) * 4 + sg] = sa;
+            }
         }
     }
-    float sa = simd_sum(acc);
-    if (lane == 0) {
-        sgs_a[sg] = sa;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        low[((size_t)i * rows + row) * R + r] = float(
-            bfloat16_t(sgs_a[0] + sgs_a[1] + sgs_a[2] + sgs_a[3]));
+    if (tid < nb * RPT) {
+        const uint j = tid / RPT;
+        const uint k = tid % RPT;
+        const threadgroup float* q = sgs_a + (j * RPT + k) * 4;
+        low[((size_t)i * rows + row0 + j) * R + r0 + k] = float(
+            bfloat16_t(q[0] + q[1] + q[2] + q[3]));
     }
 """
 
 _LOOP_GATES_BF16_SOURCE = """
-    constexpr uint COLS_PER_SG = 4;
     constexpr uint R_WORDS = R / 2;
-    constexpr uint R_STEPS = R / 64;
     const uint rows = low_shape[1];
-    uint sg = simdgroup_index_in_threadgroup;
-    uint lane = thread_index_in_simdgroup;
-    uint h0 = (threadgroup_position_in_grid.x * 4 + sg) * COLS_PER_SG;
-    uint n = threadgroup_position_in_grid.y;
-    uint row = threadgroup_position_in_grid.z;
-    size_t nr = (size_t)n * rows + row;
-    const device uint* gfp = (const device uint*)(gf_t + (size_t)n * H * 2 * R);
-    for (uint c = 0; c < COLS_PER_SG; ++c) {
-        uint h = h0 + c;
-        size_t gbase = (size_t)h * 2 * R_WORDS;
-        float g_acc = 0.0f;
-        float f_acc = 0.0f;
-        for (uint rs = 0; rs < R_STEPS; ++rs) {
-            uint r_idx = rs * 32 + lane;
-            float l0 = low[nr * R + r_idx * 2 + 0];
-            float l1 = low[nr * R + r_idx * 2 + 1];
-            uint g_word = gfp[gbase + r_idx];
-            uint f_word = gfp[gbase + R_WORDS + r_idx];
-            g_acc = fma(l0, as_type<float>(g_word << 16), g_acc);
-            g_acc = fma(l1, as_type<float>(g_word & 0xFFFF0000u), g_acc);
-            f_acc = fma(l0, as_type<float>(f_word << 16), f_acc);
-            f_acc = fma(l1, as_type<float>(f_word & 0xFFFF0000u), f_acc);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint h = thread_position_in_grid.x;
+    const uint n = threadgroup_position_in_grid.y;
+    const uint row0 = threadgroup_position_in_grid.z * RB;
+    const uint nb = min(uint(RB), rows - row0);
+    threadgroup float lows[RB * R];
+    for (uint e = tid; e < nb * R; e += 256) {
+        lows[e] = low[((size_t)n * rows + row0) * R + e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (h >= H) {
+        return;
+    }
+    // One thread sums each (row, column) over the ranks in order.
+    const device uint* gp = (const device uint*)(gf_t + ((size_t)n * H + h) * 2 * R);
+    uint gw[R_WORDS];
+    uint fw[R_WORDS];
+    #pragma clang loop unroll(full)
+    for (uint w = 0; w < R_WORDS; ++w) {
+        gw[w] = gp[w];
+        fw[w] = gp[R_WORDS + w];
+    }
+    for (uint j = 0; j < nb; ++j) {
+        const threadgroup float* l = lows + j * R;
+        float g = 0.0f;
+        float f = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint w = 0; w < R_WORDS; ++w) {
+            g = fma(l[2 * w], as_type<float>(gw[w] << 16), g);
+            g = fma(l[2 * w + 1], as_type<float>(gw[w] & 0xFFFF0000u), g);
+            f = fma(l[2 * w], as_type<float>(fw[w] << 16), f);
+            f = fma(l[2 * w + 1], as_type<float>(fw[w] & 0xFFFF0000u), f);
         }
-        g_acc = simd_sum(g_acc);
-        f_acc = simd_sum(f_acc);
-        if (lane == 0) {
-            gates[nr * (2 * H) + h] = g_acc;
-            gates[nr * (2 * H) + H + h] = f_acc;
-        }
+        size_t nr = (size_t)n * rows + row0 + j;
+        gates[nr * (2 * H) + h] = g;
+        gates[nr * (2 * H) + H + h] = f;
     }
 """
 _loop_kernels: dict = {}
@@ -716,6 +757,13 @@ def loop_bf16_supported(hidden: int, rank: int) -> bool:
     )
 
 
+# Rows and ranks per threadgroup of the BF16 controller kernels. They split
+# the work only: a row's sums do not depend on them or on the row count.
+_LOOP_ROWS_PER_GROUP = 4
+_LOOP_RANKS_PER_GROUP = 8
+_LOOP_GATE_ROWS_PER_GROUP = 8
+
+
 def loop_message_down_bf16(
     mixed: mx.array, messages: mx.array, down_t: mx.array, m0: int
 ) -> mx.array:
@@ -724,10 +772,18 @@ def loop_message_down_bf16(
     b, length, qx, hidden = mixed.shape
     rows = b * length
     n, rank = down_t.shape[0], down_t.shape[2]
+    rb, rpt = _LOOP_ROWS_PER_GROUP, _LOOP_RANKS_PER_GROUP
     return _loop_kernel("down_bf16")(
         inputs=[mixed, messages, down_t],
-        template=[("H", hidden), ("R", rank), ("M0", m0), ("XQ", qx > 1)],
-        grid=(rank * 128, n, rows),
+        template=[
+            ("H", hidden),
+            ("R", rank),
+            ("M0", m0),
+            ("XQ", qx > 1),
+            ("RB", rb),
+            ("RPT", rpt),
+        ],
+        grid=(rank // rpt * 128, n, -(-rows // rb)),
         threadgroup=(128, 1, 1),
         output_shapes=[(n, rows, rank)],
         output_dtypes=[mx.float32],
@@ -739,11 +795,12 @@ def loop_message_gates_bf16(low: mx.array, gf_t: mx.array) -> mx.array:
     [n, H, 2, r] to FP32 ``gates`` [n, rows, 2H]."""
     n, rows, rank = low.shape
     hidden = gf_t.shape[1]
+    rb = _LOOP_GATE_ROWS_PER_GROUP
     return _loop_kernel("gates_bf16")(
         inputs=[low, gf_t],
-        template=[("H", hidden), ("R", rank)],
-        grid=((hidden // 16) * 128, n, rows),
-        threadgroup=(128, 1, 1),
+        template=[("H", hidden), ("R", rank), ("RB", rb)],
+        grid=(-(-hidden // 256) * 256, n, -(-rows // rb)),
+        threadgroup=(256, 1, 1),
         output_shapes=[(n, rows, 2 * hidden)],
         output_dtypes=[mx.float32],
     )[0]
@@ -1084,7 +1141,7 @@ _DECODE_PART_SOURCE = """
     const int gy = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
     const int L = dims[0];
-    const int S = dims[1];
+    const int S = RAGGED ? dims[1] - dims[3 + int(threadgroups_per_grid.z) + b] : dims[1];
     const int NS = dims[2];
     const int lp = dims[3 + b];
     const int pos = gy % L;
@@ -1096,15 +1153,19 @@ _DECODE_PART_SOURCE = """
     const int g = int(sg) * 8 + fm;
     const bool row_ok = g < G;
     const int h = hk * G + (row_ok ? g : 0);
-    // Index of the query's own key, and the number of keys it sees.
-    const int a = (RAGGED ? S - dims[3 + int(threadgroups_per_grid.z) + b] : S)
-        - L + pos;
-    int nk = a + 1 - lp;
-    if (WINDOW > 0) {
-        nk = min(nk, WINDOW);
-    }
+    // Slots count back from utop. Full-attention rows put it a multiple of
+    // CHUNK above the newest real key, so tiles sit on absolute key positions
+    // and a verify row is tiled exactly as the decode step of its token.
+    // Windowed rows count from their own key: their cache drops old keys.
+    const int a = S - L + pos;
+    const int ua = a - lp;
+    const int utop = WINDOW > 0 ? ua + 1 : ((max(S - 1 - lp, 0)) / CHUNK + 1) * CHUNK;
+    const int shift = utop - 1 - ua;
+    const int e_lo = utop - (S - lp);
+    const int ulo = WINDOW > 0 ? max(0, ua - WINDOW + 1) : 0;
+    const int row_end = utop - ulo;
     const int d_begin = chunk * CHUNK;
-    const int d_end = min(d_begin + CHUNK, nk);
+    const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);
     const float qscale = scale[0] * LOG2E;
 
     // As in the prefill kernel: tiles staged in half (exact for FP16 and for
@@ -1151,8 +1212,8 @@ _DECODE_PART_SOURCE = """
                 const int col = (c % (D / 8)) * 8;
                 uint4 kw = uint4(0);
                 uint4 vw = uint4(0);
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + col);
                     vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + col);
                 }
@@ -1184,8 +1245,8 @@ _DECODE_PART_SOURCE = """
                 const int col = c % D;
                 float kv = 0.0f;
                 float vv = 0.0f;
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kv = float(kb_ptr[key * k_strides[2] + col * k_strides[3]]);
                     vv = float(vb_ptr[key * v_strides[2] + col * v_strides[3]]);
                 }
@@ -1210,20 +1271,22 @@ _DECODE_PART_SOURCE = """
             }
         }
 
-        // Every tile holds a visible key (d0 < d_end), so rmax is a score.
+        // A tile may hold no key this row sees; rmax then stays -FLT_MAX and
+        // the tile leaves m, l and O unchanged.
         float sc[BK / 4];
         float rmax = -FLT_MAX;
         #pragma clang loop unroll(full)
         for (int kb = 0; kb < BK / 8; ++kb) {
             #pragma clang loop unroll(full)
             for (int e = 0; e < 2; ++e) {
-                const int d = d0 + kb * 8 + fn + e;
+                const int dd = d0 + kb * 8 + fn + e;
+                const int d = dd - shift;
                 float s = Sf[kb].thread_elements()[e] * qscale;
-                if (d < R) {
+                if (d >= 0 && d < R) {
                     s += float(relp[d]) * LOG2E;
                 }
                 sc[kb * 2 + e] = s;
-                if (d < d_end) {
+                if (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW)) {
                     rmax = max(rmax, s);
                 }
             }
@@ -1239,8 +1302,9 @@ _DECODE_PART_SOURCE = """
         for (int kb = 0; kb < BK / 8; ++kb) {
             #pragma clang loop unroll(full)
             for (int e = 0; e < 2; ++e) {
-                const int d = d0 + kb * 8 + fn + e;
-                const float p = d < d_end
+                const int dd = d0 + kb * 8 + fn + e;
+                const int d = dd - shift;
+                const float p = (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW))
                     ? precise::exp2(sc[kb * 2 + e] - m_new) : 0.0f;
                 Pf[kb].thread_elements()[e] = half(p);
                 rsum += p;
@@ -1331,7 +1395,7 @@ _DECODE_FOLD_SOURCE = """
         }
     }
 """
-_decode_kernels = None
+_decode_fold_kernel = None
 # Distances per chunk for full and sliding layers. They stay fixed per layer
 # because a row's bits depend on its chunk layout.
 _DECODE_CHUNK = 1024
@@ -1359,54 +1423,178 @@ def _use_flash_decode(q, k) -> bool:
     )
 
 
-def gqa_flash_decode_attention(
-    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
-):
-    """``banded_sink_attention`` for batched or left-padded decode-sized
-    BF16/FP16 query blocks. Each row has the bits of the same row run alone.
-    ``tails[b]``: keys row ``b`` ends before the last."""
-    global _decode_kernels
-    b, hq, length, d = q.shape
-    hkv, s = k.shape[1], k.shape[2]
-    g = hq // hkv
-    if _decode_kernels is None:
-        _decode_kernels = (
-            mx.fast.metal_kernel(
-                name="omlx_inkling2_flash_decode_part",
-                input_names=["q", "k", "v", "rel", "dims", "scale"],
-                output_names=["part_o", "part_m", "part_l"],
-                source=_DECODE_PART_SOURCE,
-                ensure_row_contiguous=False,
-            ),
-            mx.fast.metal_kernel(
-                name="omlx_inkling2_flash_decode_fold",
-                input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
-                output_names=["out"],
-                source=_DECODE_FOLD_SOURCE,
-                ensure_row_contiguous=False,
-            ),
+def _rows_part_source(src: str) -> str:
+    """The shared-tile verify variant of a full-attention part kernel: one
+    threadgroup per KV head stages each tile once for every (position, head)
+    row of the block."""
+    edits = [
+        (
+            "    const int pos = gy % L;\n    const int hk = gy / L;\n",
+            "    const int hk = gy;\n",
+        ),
+        (
+            "    // The G query heads of this KV head are the rows of the tile.\n"
+            "    const int g = int(sg) * 8 + fm;\n"
+            "    const bool row_ok = g < G;\n"
+            "    const int h = hk * G + (row_ok ? g : 0);\n",
+            "    // Rows of the tile are (position, head) pairs of this KV head.\n"
+            "    const int rr = int(sg) * 8 + fm;\n"
+            "    const bool row_ok = rr < L * G;\n"
+            "    const int pos = row_ok ? rr / G : 0;\n"
+            "    const int g = row_ok ? rr % G : 0;\n"
+            "    const int h = hk * G + g;\n",
+        ),
+        ("        if (int(sg) * 8 >= G) {\n", "        if (int(sg) * 8 >= L * G) {\n"),
+    ]
+    for old, new in edits:
+        assert src.count(old) == 1, old
+        src = src.replace(old, new)
+    return src
+
+
+def _window_rows_part_source(src: str) -> str:
+    """The shared-tile verify variant for windowed rows: one simdgroup per
+    position keeps the decode step's own-key tiles, and each staged tile step
+    holds BK + L - 1 keys so every position reads its 16 at its own offset."""
+    edits = [
+        (
+            "    const int pos = gy % L;\n    const int hk = gy / L;\n",
+            "    const int hk = gy;\n    const int pos = min(int(sg), L - 1);\n",
+        ),
+        (
+            "    const int g = int(sg) * 8 + fm;\n    const bool row_ok = g < G;\n",
+            "    const int g = fm;\n    const bool row_ok = g < G && int(sg) < L;\n",
+        ),
+        (
+            "    const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);\n",
+            "    const int lag = L - 1 - pos;\n"
+            "    const int d_end = S - lp <= 0 ? d_begin"
+            " : min(d_begin + CHUNK, min(S - lp, WINDOW));\n",
+        ),
+        ("    constexpr int LDK = BK + 8;\n", "    constexpr int LDK = BK + 16;\n"),
+        (
+            "    threadgroup half Vs[BK * LDV];\n",
+            "    threadgroup half Vs[(BK + 7) * LDV];\n",
+        ),
+        (
+            "            for (int c = tid; c < BK * D / 8; c += NT) {\n",
+            "            for (int c = tid; c < (BK + L - 1) * D / 8; c += NT) {\n",
+        ),
+        (
+            "                if (d0 + r < d_end && d0 + r >= e_lo) {\n"
+            "                    const int key = lp + utop - 1 - d0 - r;\n"
+            "                    kw = ",
+            "                if (S - 1 - d0 - r >= lp) {\n"
+            "                    const int key = S - 1 - d0 - r;\n"
+            "                    kw = ",
+        ),
+        (
+            "            for (int c = tid; c < BK * D; c += NT) {\n",
+            "            for (int c = tid; c < (BK + L - 1) * D; c += NT) {\n",
+        ),
+        (
+            "                if (d0 + r < d_end && d0 + r >= e_lo) {\n"
+            "                    const int key = lp + utop - 1 - d0 - r;\n"
+            "                    kv = ",
+            "                if (S - 1 - d0 - r >= lp) {\n"
+            "                    const int key = S - 1 - d0 - r;\n"
+            "                    kv = ",
+        ),
+        ("        if (int(sg) * 8 >= G) {\n", "        if (int(sg) >= L) {\n"),
+        (
+            "                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8, LDK);\n",
+            "                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8 + lag, LDK);\n",
+        ),
+        (
+            "                simdgroup_load(Vm, Vs + kb * 8 * LDV + db * 8, LDV);\n",
+            "                simdgroup_load(Vm, Vs + (kb * 8 + lag) * LDV + db * 8, LDV);\n",
+        ),
+    ]
+    for old, new in edits:
+        assert src.count(old) == 1, old
+        src = src.replace(old, new)
+    return src
+
+
+# Simdgroups of 8 (position, head) rows per threadgroup (1024 threads max).
+_VERIFY_MAX_ROW_GROUPS = 32
+# Positions of a windowed verify block (staged tile steps hold BK + 7 keys).
+_WINDOW_ROWS_MAX = 8
+# Lone-row verify blocks up to this length take the shared-tile kernels;
+# longer blocks run the NAX banded kernel.
+_SHARED_VERIFY_MAX = 8
+_decode_parts = {}
+
+
+def _decode_part(name, source, inputs, header=""):
+    if name not in _decode_parts:
+        _decode_parts[name] = mx.fast.metal_kernel(
+            name=f"omlx_inkling2_{name}",
+            input_names=["q", *inputs, "rel", "dims", "scale"],
+            output_names=["part_o", "part_m", "part_l"],
+            header=header,
+            source=source(),
+            ensure_row_contiguous=False,
         )
-    part, fold = _decode_kernels
-    reach = min(s, window) if window else s
+    return _decode_parts[name]
+
+
+def _decode_fold():
+    global _decode_fold_kernel
+    if _decode_fold_kernel is None:
+        _decode_fold_kernel = mx.fast.metal_kernel(
+            name="omlx_inkling2_flash_decode_fold",
+            input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
+            output_names=["out"],
+            source=_DECODE_FOLD_SOURCE,
+            ensure_row_contiguous=False,
+        )
+    return _decode_fold_kernel
+
+
+def _flash_decode(
+    parts,
+    kv_inputs,
+    kv_template,
+    q,
+    hkv,
+    s,
+    rel,
+    sink,
+    scale,
+    window,
+    left_padding,
+    tails,
+):
+    b, hq, length, d = q.shape
+    g = hq // hkv
+    # Verify blocks share each staged tile across their positions.
+    if length == 1:
+        part, shared = parts("part"), False
+    elif window:
+        shared = length <= _WINDOW_ROWS_MAX and g <= 8
+        part = parts("window_rows" if shared else "part")
+    else:
+        shared = length * g <= 8 * _VERIFY_MAX_ROW_GROUPS
+        part = parts("rows" if shared else "part")
     chunk = _DECODE_SLIDING_CHUNK if window else _DECODE_CHUNK
-    ns = max(1, -(-reach // chunk))
-    nsg = max(-(-g // 8), _DECODE_STAGERS)
-    dims = mx.array([length, s, ns] + [0] * b, dtype=mx.int32)
-    if left_padding is not None:
-        dims = mx.concatenate([dims[:3], left_padding.astype(mx.int32)])
-    if tails is not None:
-        dims = mx.concatenate([dims, mx.array(tails, dtype=mx.int32)])
-    part_o, part_m, part_l = part(
+    ns = max(1, -(-(min(s, window) if window else s) // chunk))
+    if shared and window:
+        nsg = max(length, _DECODE_STAGERS)
+    else:
+        nsg = max(-(-(length * g if shared else g) // 8), _DECODE_STAGERS)
+    dims = _decode_dims(b, length, s, ns, left_padding, tails)
+    parts = part(
         inputs=[
             q,
-            k,
-            v,
+            *kv_inputs,
             mx.contiguous(rel),
             dims,
             mx.array([scale], dtype=mx.float32),
         ],
         template=[
             ("T", q.dtype),
+            *kv_template,
             ("IS_BF16", q.dtype == mx.bfloat16),
             ("D", d),
             ("HQ", hq),
@@ -1417,7 +1605,7 @@ def gqa_flash_decode_attention(
             ("NSG", nsg),
             ("RAGGED", tails is not None),
         ],
-        grid=(ns * nsg * 32, hkv * length, b),
+        grid=(ns * nsg * 32, hkv * (1 if shared else length), b),
         threadgroup=(nsg * 32, 1, 1),
         output_shapes=[
             (b, hq, length, ns, d),
@@ -1426,14 +1614,449 @@ def gqa_flash_decode_attention(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    return fold(
-        inputs=[part_o, part_m, part_l, sink, mx.array([length, ns], dtype=mx.int32)],
+    return _fold_parts(parts, sink, q, ns)
+
+
+def _decode_dims(b, length, s, ns, left_padding, tails):
+    dims = mx.array([length, s, ns] + [0] * b, dtype=mx.int32)
+    if left_padding is not None:
+        dims = mx.concatenate([dims[:3], left_padding.astype(mx.int32)])
+    if tails is not None:
+        dims = mx.concatenate([dims, mx.array(tails, dtype=mx.int32)])
+    return dims
+
+
+def _fold_parts(parts, sink, q, ns):
+    b, hq, length, d = q.shape
+    return _decode_fold()(
+        inputs=[*parts, sink, mx.array([length, ns], dtype=mx.int32)],
         template=[("T", q.dtype), ("D", d), ("HQ", hq)],
         grid=(b * hq * length * 32, 1, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(b, hq, length, d)],
         output_dtypes=[q.dtype],
     )[0]
+
+
+def _bf16_part(variant):
+    source = {
+        "part": lambda: _DECODE_PART_SOURCE,
+        "rows": lambda: _rows_part_source(_DECODE_PART_SOURCE),
+        "window_rows": lambda: _window_rows_part_source(_DECODE_PART_SOURCE),
+    }[variant]
+    name = "flash_decode_part" if variant == "part" else f"flash_verify_{variant}_part"
+    return _decode_part(name, source, ["k", "v"])
+
+
+def _q8_part(variant):
+    source = {
+        "part": _q8_part_source,
+        "rows": lambda: _rows_part_source(_q8_part_source()),
+    }[variant]
+    name = (
+        "flash_decode_part_q8"
+        if variant == "part"
+        else f"flash_verify_{variant}_part_q8"
+    )
+    return _decode_part(name, source, ["k", "v", "ks", "vs"])
+
+
+def gqa_flash_decode_attention(
+    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
+):
+    """``banded_sink_attention`` for batched or left-padded decode-sized
+    BF16/FP16 query blocks. Each row has the bits of the same row run alone.
+    ``tails[b]``: keys row ``b`` ends before the last."""
+    hkv, s = k.shape[1], k.shape[2]
+    return _flash_decode(
+        _bf16_part, [k, v], [], q, hkv, s, rel, sink, scale, window, left_padding, tails
+    )
+
+
+# The decode kernel with K and V staged from the codes of an 8-bit affine cache
+# (four per uint32, low byte first) times one scale per vector.
+def _q8_part_source() -> str:
+    src = _DECODE_PART_SOURCE
+    head = src.index("    const device T* kb_ptr")
+    tail = src.index(
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (int(sg) * 8 >= G) {"
+    )
+    staging = """    const device uint* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
+    const device uint* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
+    const device SC* ksb = ks + b * ks_strides[0] + hk * ks_strides[1];
+    const device SC* vsb = vs + b * vs_strides[0] + hk * vs_strides[1];
+    const bool vec_q8 = k_strides[3] == 1 && v_strides[3] == 1
+        && (k_strides[2] & 3) == 0 && (v_strides[2] & 3) == 0
+        && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;
+
+    // Slot r of a tile is the key at distance d0 + r.
+    for (int d0 = d_begin; d0 < d_end; d0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (vec_q8) {
+            for (int c = tid; c < BK * (D / 16); c += NT) {
+                const int r = c / (D / 16);
+                const int w4 = c % (D / 16);
+                uint4 kw = uint4(0u);
+                uint4 vw = uint4(0u);
+                float ksc = 0.0f;
+                float vsc = 0.0f;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
+                    kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + w4 * 4);
+                    vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + w4 * 4);
+                    ksc = float(ksb[key * ks_strides[2]]);
+                    vsc = float(vsb[key * vs_strides[2]]);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = w4 * 16 + i * 4 + j;
+                        const float kc = float(int(((kw[i] >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                        const float vc = float(int(((vw[i] >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                        Ks[col * LDK + r] = half(kc * ksc);
+                        Vs[r * LDV + col] = half(vc * vsc);
+                    }
+                }
+            }
+        } else {
+            for (int c = tid; c < BK * (D / 4); c += NT) {
+                const int r = c / (D / 4);
+                const int w = c % (D / 4);
+                uint kw = 0u;
+                uint vw = 0u;
+                float ksc = 0.0f;
+                float vsc = 0.0f;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
+                    kw = kb_ptr[key * k_strides[2] + w * k_strides[3]];
+                    vw = vb_ptr[key * v_strides[2] + w * v_strides[3]];
+                    ksc = float(ksb[key * ks_strides[2]]);
+                    vsc = float(vsb[key * vs_strides[2]]);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    const int col = w * 4 + j;
+                    const float kc = float(int(((kw >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                    const float vc = float(int(((vw >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                    Ks[col * LDK + r] = half(kc * ksc);
+                    Vs[r * LDV + col] = half(vc * vsc);
+                }
+            }
+        }
+"""
+    return src[:head] + staging + src[tail:]
+
+
+_MPP_HEADER = """
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+"""
+
+# The q8 part kernel on the tensor units (D = 128, full-attention rows), for
+# decode and verify alike: one simdgroup per 16 (position, head) rows, 32-key
+# tiles at the same absolute key positions as _DECODE_PART_SOURCE. A lane's 4
+# fragment columns are one code word; the key scale multiplies the score and
+# the value scale P, so tiles enter matmul2d as raw codes.
+_Q8_NAX_PART_SOURCE = """
+    constexpr int BK = 32;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const int chunk = threadgroup_position_in_grid.x;
+    const int hk = threadgroup_position_in_grid.y;
+    const int b = threadgroup_position_in_grid.z;
+    const int L = dims[0];
+    const int S = RAGGED ? dims[1] - dims[3 + int(threadgroups_per_grid.z) + b] : dims[1];
+    const int NS = dims[2];
+    const int lp = dims[3 + b];
+    const short qid = short(lane >> 2);
+    const short fm = short((qid & 4) | ((lane >> 1) & 3));
+    const short fn = short(((qid & 2) | (lane & 1)) * 4);
+    const float qscale = scale[0] * LOG2E;
+    const int utop = ((max(S - 1 - lp, 0)) / CHUNK + 1) * CHUNK;
+    const int e_lo = utop - (S - lp);
+    const int d_begin = chunk * CHUNK;
+    const int d_end = min(d_begin + CHUNK, utop);
+
+    bool rok[2];
+    int rpos[2];
+    int rh[2];
+    int shift[2];
+    const device T* relp[2];
+    for (short i = 0; i < 2; ++i) {
+        const int rr = int(sg) * 16 + fm + i * 8;
+        rok[i] = rr < L * G;
+        rpos[i] = rok[i] ? rr / G : 0;
+        rh[i] = hk * G + (rok[i] ? rr % G : 0);
+        shift[i] = rok[i] ? utop - 1 - (S - L + rpos[i] - lp) : (1 << 30);
+        relp[i] = rel + ((size_t)(b * L + rpos[i]) * HQ + rh[i]) * R;
+    }
+
+    constexpr int LDQ = D + 8;
+    threadgroup half Qs[NF * 16 * LDQ];
+    {
+        threadgroup half* qd = Qs + int(sg) * 16 * LDQ;
+        for (int c = lane; c < 16 * D; c += 32) {
+            const int r = c / D;
+            const int col = c % D;
+            const int rr = int(sg) * 16 + r;
+            float qv = 0.0f;
+            if (rr < L * G) {
+                qv = float(q[b * q_strides[0] + (hk * G + rr % G) * q_strides[1]
+                             + (rr / G) * q_strides[2] + col * q_strides[3]]);
+            }
+            qd[r * LDQ + col] = half(qv);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const threadgroup half* q0 = Qs + (int(sg) * 16 + fm) * LDQ + fn;
+    const threadgroup half* q1 = q0 + 8 * LDQ;
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto pa = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto pb = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
+    using PA = metal::remove_addrspace_t<decltype(pa)>;
+    using PB = metal::remove_addrspace_t<decltype(pb)>;
+    auto o0 = pv_op.template get_destination_cooperative_tensor<PA, PB, float>();
+    auto o1 = pv_op.template get_destination_cooperative_tensor<PA, PB, float>();
+    auto o2 = pv_op.template get_destination_cooperative_tensor<PA, PB, float>();
+    auto o3 = pv_op.template get_destination_cooperative_tensor<PA, PB, float>();
+    for (short e = 0; e < 16; ++e) {
+        o0[e] = 0.0f; o1[e] = 0.0f; o2[e] = 0.0f; o3[e] = 0.0f;
+    }
+    auto qa = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto kb = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+    using QA = metal::remove_addrspace_t<decltype(qa)>;
+    using KB = metal::remove_addrspace_t<decltype(kb)>;
+    auto sc = qk_op.template get_destination_cooperative_tensor<QA, KB, float>();
+
+    float m_run[2] = {-INFINITY, -INFINITY};
+    float l_run[2] = {0.0f, 0.0f};
+    const device uint* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
+    const device uint* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
+    const device SC* ksb = ks + b * ks_strides[0] + hk * ks_strides[1];
+    const device SC* vsb = vs + b * vs_strides[0] + hk * vs_strides[1];
+    const int kw = k_strides[3];
+    const int vw = v_strides[3];
+    const int top = lp + utop - 1;
+    const bool sg_live = int(sg) * 16 < L * G;
+
+    for (int d0 = d_begin; d0 < d_end && sg_live; d0 += BK) {
+        const device uint* kr[2][2];
+        for (short tn = 0; tn < 2; ++tn) {
+            for (short i = 0; i < 2; ++i) {
+                const int key = clamp(top - d0 - (tn * 16 + fm + i * 8), 0, S - 1);
+                kr[tn][i] = kb_ptr + key * k_strides[2] + (fn / 4) * kw;
+            }
+        }
+        for (short e = 0; e < 16; ++e) {
+            sc[e] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (short kk = 0; kk < D / 16; ++kk) {
+            const half4 qv0 = *(const threadgroup half4*)(q0 + kk * 16);
+            const half4 qv1 = *(const threadgroup half4*)(q1 + kk * 16);
+            for (short j = 0; j < 4; ++j) {
+                qa[j] = qv0[j];
+                qa[4 + j] = qv1[j];
+            }
+            for (short tn = 0; tn < 2; ++tn) {
+                for (short i = 0; i < 2; ++i) {
+                    const half4 kv4 = half4(as_type<char4>(kr[tn][i][kk * 4 * kw]));
+                    for (short j = 0; j < 4; ++j) {
+                        kb[tn * 8 + i * 4 + j] = kv4[j];
+                    }
+                }
+            }
+            qk_op.run(qa, kb, sc);
+        }
+
+        float s[2][2][4];
+        bool ok[2][2][4];
+        float vsc[2][4];
+        float rmax[2] = {-INFINITY, -INFINITY};
+        for (short tn = 0; tn < 2; ++tn) {
+            for (short j = 0; j < 4; ++j) {
+                const int dd = d0 + tn * 16 + fn + j;
+                const bool kvalid = dd < d_end && dd >= e_lo;
+                const int key = clamp(top - dd, 0, S - 1);
+                const float ksc = float(ksb[key * ks_strides[2]]) * qscale;
+                vsc[tn][j] = kvalid ? float(vsb[key * vs_strides[2]]) : 0.0f;
+                for (short i = 0; i < 2; ++i) {
+                    const int d = dd - shift[i];
+                    float x = float(sc[tn * 8 + i * 4 + j]) * ksc;
+                    if (d >= 0 && d < R) {
+                        x += float(relp[i][d]) * LOG2E;
+                    }
+                    const bool vis = kvalid && d >= 0;
+                    s[tn][i][j] = x;
+                    ok[tn][i][j] = vis;
+                    rmax[i] = vis ? max(rmax[i], x) : rmax[i];
+                }
+            }
+        }
+        float factor[2];
+        float mnew[2];
+        float rs[2] = {0.0f, 0.0f};
+        for (short i = 0; i < 2; ++i) {
+            rmax[i] = max(rmax[i], simd_shuffle_xor(rmax[i], ushort(1)));
+            rmax[i] = max(rmax[i], simd_shuffle_xor(rmax[i], ushort(8)));
+            mnew[i] = max(m_run[i], rmax[i]);
+            factor[i] = m_run[i] == -INFINITY ? 0.0f : exp2(m_run[i] - mnew[i]);
+            m_run[i] = mnew[i];
+        }
+        if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f)) {
+            for (short e = 0; e < 16; ++e) {
+                const float f = factor[(e >> 2) & 1];
+                o0[e] *= f; o1[e] *= f; o2[e] *= f; o3[e] *= f;
+            }
+        }
+
+        for (short ks16 = 0; ks16 < 2; ++ks16) {
+            for (short i = 0; i < 2; ++i) {
+                for (short j = 0; j < 4; ++j) {
+                    const float p = ok[ks16][i][j] ? exp2(s[ks16][i][j] - mnew[i]) : 0.0f;
+                    rs[i] += p;
+                    pa[i * 4 + j] = half(p * vsc[ks16][j]);
+                }
+            }
+            const int key0 = clamp(top - d0 - (ks16 * 16 + fm), 0, S - 1);
+            const int key1 = clamp(top - d0 - (ks16 * 16 + fm + 8), 0, S - 1);
+            const device uint* v0 = vb_ptr + key0 * v_strides[2] + (fn / 4) * vw;
+            const device uint* v1 = vb_ptr + key1 * v_strides[2] + (fn / 4) * vw;
+            #pragma clang loop unroll(full)
+            for (short np = 0; np < 4; ++np) {
+                for (short tn = 0; tn < 2; ++tn) {
+                    const half4 a = half4(as_type<char4>(v0[((np * 32 + tn * 16) / 4) * vw]));
+                    const half4 c = half4(as_type<char4>(v1[((np * 32 + tn * 16) / 4) * vw]));
+                    for (short j = 0; j < 4; ++j) {
+                        pb[tn * 8 + j] = a[j];
+                        pb[tn * 8 + 4 + j] = c[j];
+                    }
+                }
+                if (np == 0) pv_op.run(pa, pb, o0);
+                else if (np == 1) pv_op.run(pa, pb, o1);
+                else if (np == 2) pv_op.run(pa, pb, o2);
+                else pv_op.run(pa, pb, o3);
+            }
+        }
+        for (short i = 0; i < 2; ++i) {
+            rs[i] += simd_shuffle_xor(rs[i], ushort(1));
+            rs[i] += simd_shuffle_xor(rs[i], ushort(8));
+            l_run[i] = l_run[i] * factor[i] + rs[i];
+        }
+    }
+
+    for (short i = 0; i < 2; ++i) {
+        if (!rok[i]) {
+            continue;
+        }
+        // A chunk past the row's keys leaves l == 0 and the fold skips it.
+        const size_t slot = (((size_t)b * HQ + rh[i]) * L + rpos[i]) * NS + chunk;
+        if (fn == 0) {
+            part_m[slot] = m_run[i] == -INFINITY ? 0.0f : m_run[i];
+            part_l[slot] = l_run[i];
+        }
+        device float* op = part_o + slot * D + fn;
+        for (short tn = 0; tn < 2; ++tn) {
+            for (short j = 0; j < 4; ++j) {
+                const short e = tn * 8 + i * 4 + j;
+                op[tn * 16 + j] = o0[e];
+                op[32 + tn * 16 + j] = o1[e];
+                op[64 + tn * 16 + j] = o2[e];
+                op[96 + tn * 16 + j] = o3[e];
+            }
+        }
+    }
+"""
+
+
+def _q8_nax_attention(q, k, v, rel, sink, scale, left_padding, tails):
+    b, hq, length, d = q.shape
+    hkv, s = k.indices.shape[1], int(k.shape[2])
+    g = hq // hkv
+    ns = max(1, -(-s // _DECODE_CHUNK))
+    nf = -(-(length * g) // 16)
+    part = _decode_part(
+        "flash_decode_part_q8_nax",
+        lambda: _Q8_NAX_PART_SOURCE,
+        ["k", "v", "ks", "vs"],
+        header=_MPP_HEADER,
+    )
+    parts = part(
+        inputs=[
+            q,
+            k.indices,
+            v.indices,
+            k.norms,
+            v.norms,
+            mx.contiguous(rel),
+            _decode_dims(b, length, s, ns, left_padding, tails),
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[
+            ("T", q.dtype),
+            ("SC", k.norms.dtype),
+            ("D", d),
+            ("HQ", hq),
+            ("G", g),
+            ("R", rel.shape[-1]),
+            ("CHUNK", _DECODE_CHUNK),
+            ("NF", nf),
+            ("RAGGED", tails is not None),
+        ],
+        grid=(ns * nf * 32, hkv, b),
+        threadgroup=(nf * 32, 1, 1),
+        output_shapes=[
+            (b, hq, length, ns, d),
+            (b, hq, length, ns),
+            (b, hq, length, ns),
+        ],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return _fold_parts(parts, sink, q, ns)
+
+
+def q8_decode_ok(q, kv) -> bool:
+    """Whether decode-sized ``q`` attends over the 8-bit affine cache ``kv``
+    in place."""
+    return kv.bits == 8 and flash_decode_ok(q, kv.keys.indices)
+
+
+def gqa_flash_decode_attention_q8(
+    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
+):
+    """``gqa_flash_decode_attention`` over the codes of an 8-bit affine cache.
+
+    ``q`` is in the key rotation and the output in the value rotation; ``k``
+    and ``v`` are the cache's states (``indices`` [B, Hkv, >= S, D/4] uint32,
+    ``norms`` [B, Hkv, >= S]) with S keys in ``shape[2]``.
+    """
+    b, hq, length, d = q.shape
+    hkv = k.indices.shape[1]
+    g = hq // hkv
+    # Blocks of up to 7 16-row fragments (Q within the 32 KB of threadgroup
+    # memory) run on the tensor units, decode steps and verify blocks alike.
+    if is_nax_available() and not window and d == 128 and length * g <= 7 * 16:
+        return _q8_nax_attention(q, k, v, rel, sink, scale, left_padding, tails)
+    return _flash_decode(
+        _q8_part,
+        [k.indices, v.indices, k.norms, v.norms],
+        [("SC", k.norms.dtype)],
+        q,
+        k.indices.shape[1],
+        int(k.shape[2]),
+        rel,
+        sink,
+        scale,
+        window,
+        left_padding,
+        tails,
+    )
 
 
 def _use_flash(length: int, window: int) -> bool:
@@ -1514,9 +2137,14 @@ def banded_sink_attention(
     ``gqa_flash_decode_attention``.
     """
     b, length = q.shape[0], q.shape[2]
-    if (b > 1 or left_padding is not None) and flash_decode_ok(q, k):
-        # Batches, and a row left alone in a batch cache: the kernel reads
-        # left_padding itself instead of masking every cached key.
+    lone_verify = 1 < length <= _SHARED_VERIFY_MAX and not is_row_exact_armed()
+    if (window or b > 1 or left_padding is not None or lone_verify) and flash_decode_ok(
+        q, k
+    ):
+        # Batches, a row left alone in a batch cache, verify blocks and every
+        # windowed row: the kernel reads left_padding itself instead of masking
+        # every cached key, stages each tile once for every position of a
+        # verify block, and a windowed row has the same bits alone as in a batch.
         return gqa_flash_decode_attention(
             q,
             k,
