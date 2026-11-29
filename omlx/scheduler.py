@@ -55,7 +55,11 @@ from mlx_vlm.models import cache as _vlm_cache
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
-from .cache.paged_cache import PagedCacheManager
+from .cache.paged_cache import (
+    PagedCacheManager,
+    is_window_layer,
+    keep_window_checkpoint,
+)
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
@@ -10099,6 +10103,9 @@ class Scheduler:
             return
 
         snapshot_block_size = snapshot_block_size or block_size
+        lean = self._swa_snapshot_is_lean(
+            request_id, token_count, snapshot_block_size, source
+        )
 
         # Offload snapshot to SSD if store is available, keeping only a
         # None marker in the dict.  Falls back to in-memory storage when
@@ -10114,7 +10121,11 @@ class Scheduler:
                     request_id,
                     token_count,
                     snapshot_cache,
-                    self._extract_snapshot_cache_states,
+                    (
+                        self._extract_lean_snapshot_cache_states
+                        if lean
+                        else self._extract_snapshot_cache_states
+                    ),
                     block_size=snapshot_block_size,
                 )
             if saved:
@@ -10132,7 +10143,9 @@ class Scheduler:
                 )
                 self._boundary_cache_snapshots[request_id][token_count] = (
                     _compact_boundary_snapshot_value(
-                        self._prefill_snapshot_value(snapshot_cache),
+                        self._swa_lean_value(
+                            self._prefill_snapshot_value(snapshot_cache), lean
+                        ),
                         token_count,
                         snapshot_block_size,
                         self._stream,
@@ -10142,7 +10155,9 @@ class Scheduler:
         else:
             self._boundary_cache_snapshots[request_id][token_count] = (
                 _compact_boundary_snapshot_value(
-                    self._prefill_snapshot_value(snapshot_cache),
+                    self._swa_lean_value(
+                        self._prefill_snapshot_value(snapshot_cache), lean
+                    ),
                     token_count,
                     snapshot_block_size,
                     self._stream,
@@ -10169,6 +10184,42 @@ class Scheduler:
         )
 
     _PREFILL_SNAPSHOT_MARKER = "__prefill_extracted__"
+
+    def _swa_snapshot_is_lean(
+        self, request_id: str, token_count: int, block_size: int, source: str
+    ) -> bool:
+        if source == _TAIL_SNAPSHOT_SOURCE:
+            return False
+        prompt = self.requests[request_id].prompt_token_ids
+        if not prompt:
+            return False
+        prompt_blocks = (len(prompt) - 1) // block_size
+        # The prompt's selection is a superset of what the store keeps once
+        # the output is appended (keep_window_checkpoint only drops as n grows).
+        return not keep_window_checkpoint(token_count // block_size - 1, prompt_blocks)
+
+    @staticmethod
+    def _swa_drop_window_states(layers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for layer in layers:
+            if is_window_layer(layer):
+                layer["state"] = (mx.zeros((1,)), mx.zeros((1,)))
+        return layers
+
+    def _swa_lean_value(self, value: Any, lean: bool) -> Any:
+        if (
+            lean
+            and isinstance(value, tuple)
+            and len(value) == 2
+            and value[0] == self._PREFILL_SNAPSHOT_MARKER
+        ):
+            self._swa_drop_window_states(value[1])
+        return value
+
+    def _extract_lean_snapshot_cache_states(
+        self, snapshot_cache: list[Any]
+    ) -> tuple[list[dict[str, Any]], Any]:
+        states, tokens = self._extract_snapshot_cache_states(snapshot_cache)
+        return self._swa_drop_window_states(states), tokens
 
     def _prefill_snapshot_value(self, snapshot_cache: list[Any]) -> Any:
         """In-memory snapshot value: pre-extracted states when possible.
