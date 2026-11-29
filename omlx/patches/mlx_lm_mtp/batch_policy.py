@@ -115,6 +115,22 @@ class BatchPolicy:
             d for d in range(self.max_depth, 0, -1) if len(self.costs.get(d, ())) < 3
         ]
         if pending:
+            # For deep block drafters (max_depth > 3, e.g. Inkling2 DSpark=7),
+            # once the top two depths are measured and both clearly lose to
+            # ordinary decode, jump straight to depth=1 instead of compiling
+            # and sweeping every intermediate depth (d=5..2) before parking.
+            if (
+                self.max_depth > 3
+                and self.standard
+                and len(self.costs.get(self.max_depth, ())) >= 3
+                and len(self.costs.get(self.max_depth - 1, ())) >= 3
+            ):
+                best_so_far = max(self.costs, key=self.score)
+                if self.score(best_so_far) < self.score(0) * _CLEAR_LOSS:
+                    self.clear_losing += 1
+                    self.cur = 1
+                    return
+                self.clear_losing = 0
             self.cur = pending[0]
             return
         self.decisions += 1

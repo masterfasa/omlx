@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import weakref
 from dataclasses import dataclass, field
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -672,12 +673,22 @@ def _project_slice(
     return _dense(proj.weight[start:end], x)
 
 
+_INT8_PREFILL_MIN_SEQ = 8192
+_FAST_M1 = os.environ.get("OMLX_INKLING2_FAST_M1", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+
 def _rows_linear(proj: nn.Module, x: mx.array) -> mx.array:
     """``proj(x)``. Decode and verify rows (row-exact armed) of an affine
     group-64 QuantizedLinear run the tensor-unit skinny kernel, whose K split
     depends on the shape only, so a row has the same bits at every batch size
     and block length."""
     k = x.shape[-1]
+    if _FAST_M1 and x.size // k == 1:
+        return proj(x)
     if not (
         type(proj) is nn.QuantizedLinear
         and is_row_exact_armed()
@@ -950,7 +961,7 @@ class Inkling2Attention(nn.Module):
                         tails=_affine_tails(kv),
                     )
                     return kv.value_codec._rotate_inverse(out).astype(dtype)
-                if kv.bits == 8:
+                if kv.bits == 8 and k.indices.shape[2] >= _INT8_PREFILL_MIN_SEQ:
                     int8_keys = (rotated, k.indices.view(mx.int8), k.norms)
                 k = kv.key_codec.dequantize_rotated(k, dtype)
                 v = kv.value_codec.dequantize_rotated(v, dtype)
