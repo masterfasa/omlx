@@ -1256,6 +1256,32 @@ _mlx_lm_generate_module._extend_cache = _patched_extend_cache
 PromptProcessingBatch.split = _patched_ppb_split
 
 
+class _EvalEachLayer(list):
+    # Iterating materializes each layer before the next, so filter frees one
+    # layer's old arrays at a time.
+    def __iter__(self):
+        for layer in list.__iter__(self):
+            yield layer
+            _eval_cache_layer(layer)
+
+
+_original_generation_batch_filter = GenerationBatch.filter
+
+
+def _patched_generation_batch_filter(self, keep):
+    if len(keep) == len(self.uids):
+        return _original_generation_batch_filter(self, keep)
+    # Materialize each layer as it is filtered, as merge and extend do.
+    self.prompt_cache = _EvalEachLayer(self.prompt_cache)
+    try:
+        return _original_generation_batch_filter(self, keep)
+    finally:
+        self.prompt_cache = list(self.prompt_cache)
+
+
+GenerationBatch.filter = _patched_generation_batch_filter
+
+
 # Monkey-patch ChunkedKVCache for Llama-4 (Scout / Maverick): mlx_lm's
 # ChunkedKVCache lacks the batch-aware methods (`merge`, `filter`, `extract`,
 # `size`, `extend`) that BatchGenerator's continuous-batching code path

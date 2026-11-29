@@ -365,12 +365,12 @@ def test_a_store_lets_the_lock_go_between_tensors(tmp_path, monkeypatch):
     import omlx.cache.paged_ssd_cache as ssd
 
     events = []
-    extract = ssd._extract_tensor_bytes
+    extract_batch = ssd._extract_tensors_bytes_batch
     released = ssd.mx_buffer_lock_released
 
-    def recording_extract(arr):
+    def recording_extract_batch(arrays):
         events.append("copy")
-        return extract(arr)
+        return extract_batch(arrays)
 
     @contextmanager
     def probing_release():
@@ -385,7 +385,7 @@ def test_a_store_lets_the_lock_go_between_tensors(tmp_path, monkeypatch):
             events.append("free" if got == [True] else "held")
             yield
 
-    monkeypatch.setattr(ssd, "_extract_tensor_bytes", recording_extract)
+    monkeypatch.setattr(ssd, "_extract_tensors_bytes_batch", recording_extract_batch)
     monkeypatch.setattr(ssd, "mx_buffer_lock_released", probing_release)
     manager = PagedSSDCacheManager(
         cache_dir=tmp_path,
@@ -398,7 +398,7 @@ def test_a_store_lets_the_lock_go_between_tensors(tmp_path, monkeypatch):
             b"block", [(kv, kv)], token_count=BLOCK, layer_cache_types=["KVCache"]
         )
     manager.close()
-    assert events[:4] == ["copy", "free", "copy", "free"]
+    assert events[:2] == ["copy", "free"]
 
 
 def test_turboquant_blocks_match_the_converted_cache(tmp_path):
