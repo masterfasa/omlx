@@ -105,6 +105,17 @@ inline uint qsa_order_key(float score) {
 }
 """
 
+_DECODE_SELECT_KEYS = r"""
+    // Thread tid holds blocks tid, tid + TG, ... (slots past n are never counted).
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        keys[j] = e < n
+            ? qsa_order_key(qsa_decode_block_score(head_scores, n, e, H, div))
+            : 0u;
+    }
+"""
+
 _DECODE_SELECT_SOURCE = r"""
     constexpr uint TG = 1024;
     const uint n = uint(head_scores_shape[head_scores_ndim - 1]);
@@ -116,15 +127,7 @@ _DECODE_SELECT_SOURCE = r"""
     threadgroup uint decided[2];
     threadgroup uint sg_counts[PER][TG / 32];
 
-    // Thread tid holds blocks tid, tid + TG, ... (slots past n are never counted).
-    uint keys[PER];
-    for (uint j = 0; j < PER; ++j) {
-        const uint e = j * TG + tid;
-        keys[j] = e < n
-            ? qsa_order_key(qsa_decode_block_score(head_scores, n, e, H, div))
-            : 0u;
-    }
-
+""" + _DECODE_SELECT_KEYS + r"""
     // Radix-select the K-th largest key, eight bits per pass from the top:
     // `prefix` holds the decided high bits, `remaining` how many of the keys
     // sharing them are still to be selected.
@@ -256,6 +259,168 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
         tokens[K * R + tid] = int(n * R + tid);
     }
 """
+
+
+# The same selection for every query of a left-padded batch (B > 1 decode
+# and verify windows), one threadgroup per query. A query sees its first
+# ``visible`` row tokens: blocks past its complete ones are -inf in MLX's
+# scores, so they order below every real score (key 0; real scores are
+# shifted up by one) and fill the top k, by index, only when fewer than k
+# blocks are complete. Those slots come out invalid either way.
+_BATCHED_SELECT_KEYS = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const int vis = visible[row];
+    const uint complete = uint(vis) / R;
+    // Head-major head_scores [B, H, L, n]: head h of query (b, l) starts at
+    // ((b * H + h) * L + l) * n; token-major (TM) [B, L, H, n] at
+    // ((b * L + l) * H + h) * n.
+    const device float* hs = head_scores
+        + (TM ? size_t(row) * H : size_t(row / L) * H * L + row % L) * n;
+    const size_t hstride = TM ? size_t(n) : size_t(L) * n;
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        uint key = 0u;
+        if (e < n && e < complete) {
+            float total = 0.0f;
+            for (uint h = 0; h < H; ++h) {
+                const float v = hs[h * hstride + e];
+                total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+            }
+            const float score = metal::precise::divide(total, div);
+            key = metal::isnan(score) ? 0xFFFFFFFFu : as_type<uint>(score) + 1u;
+        }
+        keys[j] = key;
+    }
+"""
+
+_BATCHED_SELECT_EPILOGUE = r"""
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint W = K * R + R - 1;
+    device int* row_tokens = tokens + size_t(row) * W;
+    device bool* row_valid = valid + size_t(row) * W;
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = sg_counts[j][lane];
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits >> j) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            const uint e = j * TG + tid;
+            const bool ok = e < complete;
+            for (uint r = 0; r < R; ++r) {
+                row_tokens[rank * R + r] = ok ? int(e * R + r) : 0;
+                row_valid[rank * R + r] = ok;
+            }
+        }
+        carry += simd_sum(v);
+    }
+    if (tid < R - 1) {
+        const int t = int(complete * R + tid);
+        const bool ok = t < vis;
+        row_tokens[K * R + tid] = ok ? t : 0;
+        row_valid[K * R + tid] = ok;
+    }
+"""
+
+_BATCHED_SELECT_KERNEL = None
+
+
+def batched_block_selection_tokens(
+    head_scores: mx.array,
+    visible: mx.array,
+    *,
+    head_dim: int,
+    compress_ratio: int,
+    block_topk: int,
+    token_major: bool = False,
+) -> tuple[mx.array, mx.array] | None:
+    """:func:`batched_causal_block_selection`'s tokens and validity from the
+    FP32 head scores ``[B, heads, L, blocks]`` (``[B, L, heads, blocks]``
+    when ``token_major``) in one launch, or None.
+
+    Tokens ``[B, L, block_topk * ratio + ratio - 1]``: each query's winning
+    blocks widened to tokens in increasing order, then its tail; slots of
+    blocks past the query's complete ones, and of tail tokens it does not
+    see, are 0 and invalid. With more complete blocks than ``block_topk`` the
+    valid prefix is exactly :func:`decode_block_selection_tokens` of the
+    query's own scores.
+    """
+
+    global _BATCHED_SELECT_KERNEL
+    if _DECODE_SELECT_DISABLED:
+        return None
+    if head_scores.ndim != 4 or head_scores.dtype != mx.float32:
+        return None
+    batch, heads, length, blocks = (int(d) for d in head_scores.shape)
+    if token_major:
+        heads, length = length, heads
+    if (
+        compress_ratio <= 1
+        or not 0 < block_topk < blocks
+        or tuple(visible.shape) != (batch, length)
+    ):
+        return None
+    per_thread = 1
+    while per_thread * _DECODE_SELECT_THREADS < blocks:
+        per_thread *= 2
+    if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
+        return None
+    signature = (
+        "batched", heads, length, block_topk, compress_ratio, per_thread, token_major
+    )
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    width = block_topk * compress_ratio + compress_ratio - 1
+    try:
+        if _BATCHED_SELECT_KERNEL is None:
+            _BATCHED_SELECT_KERNEL = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_batched_select_tokens",
+                input_names=["head_scores", "visible", "divisor"],
+                output_names=["tokens", "valid"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_SOURCE.replace(
+                    _DECODE_SELECT_KEYS, _BATCHED_SELECT_KEYS
+                )
+                + _BATCHED_SELECT_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+        divisor = _DECODE_SELECT_DIVISORS.get(head_dim)
+        if divisor is None:
+            divisor = mx.array([math.sqrt(head_dim)], dtype=mx.float32)
+            mx.eval(divisor)
+            _DECODE_SELECT_DIVISORS[head_dim] = divisor
+        tokens, valid = _BATCHED_SELECT_KERNEL(
+            inputs=[head_scores, visible.astype(mx.int32), divisor],
+            template=[
+                ("H", heads),
+                ("L", length),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", per_thread),
+                ("TM", int(token_major)),
+            ],
+            grid=(_DECODE_SELECT_THREADS, batch * length, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(batch, length, width)] * 2,
+            output_dtypes=[mx.int32, mx.bool_],
+        )
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(tokens, valid)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return tokens, valid
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
 
 
 def _decode_block_selection(
@@ -1419,6 +1584,73 @@ def contiguous_causal_gathered_qsa(
     return mx.concatenate(outputs, axis=1)
 
 
+def gathered_qsa_decode_rows(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    index_queries: mx.array,
+    pooled_index_keys: mx.array,
+    *,
+    first_key_tokens: int,
+    head_dim: int,
+    indexer_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+) -> mx.array | None:
+    """:func:`contiguous_causal_gathered_qsa_decode` of consecutive decode rows
+    in one go, bit for bit, or None to run them one at a time.
+
+    Row ``r`` of ``queries`` ``[1, H, R, D]`` / ``index_queries``
+    ``[1, R, heads, D]`` sees the first ``first_key_tokens + r`` K/V rows and
+    every complete block of them in ``pooled_index_keys``, which must exceed
+    the block budget for every row. One FP32 matmul scores all rows (each
+    product is the one the row's own matmul computes) and one launch selects
+    each row's blocks; the gather and SDPA stay per row, as in the serial step.
+    """
+
+    rows = int(queries.shape[2])
+    block_budget = token_budget // compress_ratio
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or index_queries.shape[:2] != (1, rows)
+        or index_queries.shape[1] >= _NATIVE_SCORE_MIN_ROWS
+        or first_key_tokens // compress_ratio <= block_budget
+        or pooled_index_keys.shape[1]
+        < (first_key_tokens + rows - 1) // compress_ratio
+    ):
+        return None
+    head_scores = _portable_indexer_head_scores(
+        index_queries, pooled_index_keys, indexer_head_dim
+    )
+    visible = mx.arange(first_key_tokens, first_key_tokens + rows, dtype=mx.int32)
+    selected = batched_block_selection_tokens(
+        head_scores,
+        visible[None],
+        head_dim=indexer_head_dim,
+        compress_ratio=compress_ratio,
+        block_topk=block_budget,
+        token_major=True,
+    )
+    if selected is None:
+        return None
+    tokens = selected[0]
+    outputs = []
+    for row in range(rows):
+        key_tokens = first_key_tokens + row
+        width = block_budget * compress_ratio + key_tokens % compress_ratio
+        row_tokens = tokens[:, row, :width]
+        outputs.append(
+            _decode_qsa_sdpa(
+                mx.contiguous(queries[:, :, row : row + 1]),
+                _gather_kv_rows(keys[..., :key_tokens, :], row_tokens),
+                _gather_kv_rows(values[..., :key_tokens, :], row_tokens),
+                head_dim**-0.5,
+            ).transpose(0, 2, 1, 3)
+        )
+    return outputs[0] if rows == 1 else mx.concatenate(outputs, axis=1)
+
+
 def batched_causal_block_selection(
     index_queries: mx.array,
     pooled_index_keys: mx.array,
@@ -1448,6 +1680,15 @@ def batched_causal_block_selection(
     scores = index_queries.astype(mx.float32) @ pooled_index_keys[:, None].astype(
         mx.float32
     ).swapaxes(-1, -2)
+    selected = batched_block_selection_tokens(
+        scores,
+        visible,
+        head_dim=indexer_head_dim,
+        compress_ratio=ratio,
+        block_topk=block_topk,
+    )
+    if selected is not None:
+        return selected
     scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer_head_dim)
     scores = mx.where(
         mx.arange(blocks)[None, None] < complete[..., None], scores, -mx.inf

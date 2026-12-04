@@ -315,3 +315,57 @@ def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, ro
     assert _bit_equal(verified, serial)
     for got, want in zip(verified_state, serial_state):
         assert _bit_equal(got, want)
+
+
+def _text_positions(start: int, length: int) -> mx.array:
+    return mx.arange(start, start + length, dtype=mx.int32)[None]
+
+
+# 2045: the window crosses the 512-block budget (dense rows, then gathered);
+# 2060 / 16382: every row gathered, through several new complete blocks.
+@pytest.mark.parametrize("context,rows", [(2045, 16), (2060, 4), (2060, 16), (16382, 8)])
+def test_gathered_verify_rows_equal_serial_decode_steps(
+    shared_prefill, monkeypatch, context, rows
+):
+    """Text-position windows past the budget select every sparse row in one
+    launch; each row must still equal its serial gathered decode step."""
+    attn, cache = shared_prefill(context)
+    batched = []
+    original = language.gathered_qsa_decode_rows
+
+    def spy(*args, **kwargs):
+        out = original(*args, **kwargs)
+        batched.append(out is not None)
+        return out
+
+    monkeypatch.setattr(language, "gathered_qsa_decode_rows", spy)
+    mx.random.seed(41 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verified = attn(
+            x,
+            mask="causal",
+            cache=cache,
+            position_ids=_text_positions(cache.offset, rows),
+            target_verify=True,
+        )
+        mx.eval(verified)
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+    verified_state = _state(cache)
+    assert batched == [True]
+    cache.trim(rows)
+    serial = []
+    for row in range(rows):
+        out = attn(
+            x[:, row : row + 1],
+            mask=None,
+            cache=cache,
+            position_ids=_text_positions(cache.offset, 1),
+        )
+        mx.eval(out)
+        serial.append(out)
+    assert _bit_equal(verified, mx.concatenate(serial, axis=1))
+    for got, want in zip(verified_state, _state(cache)):
+        assert _bit_equal(got, want)

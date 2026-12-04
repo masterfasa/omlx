@@ -55,6 +55,7 @@ from .qsa_fast import (
     batched_causal_block_selection,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
+    gathered_qsa_decode_rows,
     decode_block_selection_mask,
     masked_decode_sdpa,
     pool_completed_index_keys,
@@ -2252,31 +2253,56 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
-        outputs = []
+        # Each row appends its indexer key and pools its completed blocks on
+        # the serial schedule. The bank only grows, so a row's blocks are a
+        # prefix of the final bank: the sparse rows are then scored and
+        # selected together, bit for bit as one at a time.
+        ratio = self.indexer.compress_ratio
+        pooled_index_keys = None
+        first_sparse = length
         for row in range(length):
-            key_tokens = past_len + row + 1
-            # A decode step's query is a contiguous [1, H, 1, D] array; the
-            # native decode SDPA accepts only that layout.
-            row_queries = mx.contiguous(queries[:, :, row : row + 1])
             cache.update_indexer(
                 raw_index_keys[:, row : row + 1],
                 text_position_ids[..., row : row + 1],
             )
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
-            if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
+            if (past_len + row + 1) // ratio > self.indexer.block_topk:
+                first_sparse = min(first_sparse, row)
                 pooled_index_keys = cache.pooled_indexer_keys(
-                    self.indexer.compress_ratio,
+                    ratio,
                     self.indexer.k_layernorm,
                     self.indexer._apply_rope,
                     cache_tag=self.indexer,
                 )
+        sparse = None
+        if first_sparse < length - 1:
+            sparse = gathered_qsa_decode_rows(
+                queries[:, :, first_sparse:],
+                keys,
+                values,
+                index_queries[:, first_sparse:],
+                pooled_index_keys,
+                first_key_tokens=past_len + first_sparse + 1,
+                head_dim=self.head_dim,
+                indexer_head_dim=self.indexer.head_dim,
+                compress_ratio=ratio,
+                token_budget=self.indexer.token_budget,
+            )
+
+        outputs = []
+        for row in range(length if sparse is None else first_sparse):
+            key_tokens = past_len + row + 1
+            # A decode step's query is a contiguous [1, H, 1, D] array; the
+            # native decode SDPA accepts only that layout.
+            row_queries = mx.contiguous(queries[:, :, row : row + 1])
+            row_keys = keys[..., :key_tokens, :]
+            row_values = values[..., :key_tokens, :]
+            if key_tokens // ratio > self.indexer.block_topk:
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
                     row_values,
                     index_queries[:, row : row + 1],
-                    pooled_index_keys,
+                    pooled_index_keys[:, : key_tokens // ratio],
                     num_query_heads=self.num_attention_heads,
                     num_key_value_heads=self.num_key_value_heads,
                     head_dim=self.head_dim,
@@ -2294,7 +2320,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     mask=None,
                 ).transpose(0, 2, 1, 3)
             outputs.append(output)
-        output = outputs[0] if length == 1 else mx.concatenate(outputs, axis=1)
+        if sparse is not None:
+            outputs.append(sparse)
+        output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
