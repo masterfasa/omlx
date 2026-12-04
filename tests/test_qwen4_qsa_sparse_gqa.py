@@ -390,6 +390,40 @@ def test_nax_attention_matches_native_and_fp64_reference(
 
 
 @needs_nax
+@pytest.mark.parametrize(
+    ("lq", "q_offset"),
+    # (33, 0): all dense, one query left unpaired; (40, 2030): pairs end where
+    # selections start to drop blocks; (7, 1): every tail length in a pair.
+    [(33, 0), (40, 2030), (7, 1)],
+)
+def test_nax_paired_dense_queries_match_one_query_per_threadgroup(
+    monkeypatch, lq, q_offset
+):
+    """GQA = 8 runs two dense queries per 16-row tile, bit for bit as one."""
+    pairs = qsa_nax.dense_query_pairs(lq, q_offset, 8)
+    assert pairs > 0
+    # Every paired query selects all of its complete blocks.
+    assert (q_offset + 2 * pairs) // 4 <= 512
+    rng = np.random.default_rng(lq)
+    mx.random.seed(lq)
+    kl = q_offset + lq
+    q = mx.random.normal((1, 16, lq, 256)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    sel = mx.array(_selections(rng, lq, q_offset))[None]
+
+    paired = qsa_nax.sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    monkeypatch.setattr(qsa_nax, "PAIR_DENSE_QUERIES", False)
+    single = qsa_nax.sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    mx.eval(paired, single)
+
+    assert mx.array_equal(paired, single).item()
+    ref = _nax_fp64_reference(q, k, v, np.array(sel[0]), q_offset)
+    got = np.array(paired.astype(mx.float32))[0]
+    assert np.max(np.abs(got - ref) / (np.abs(ref) * 2.0**-7 + 1e-3)) <= 1.0
+
+
+@needs_nax
 @needs_native
 @pytest.mark.parametrize("kl_mod", [1, 2, 3])
 def test_rows_past_kl_are_never_consumed(kl_mod):
