@@ -968,6 +968,8 @@ def _shard_qwen4(
             shard_inplace(block.down_proj, "sharded-to-all", group=group)
         layer.sharding_group = group
 
+    # Every rank evaluates the trunk's final hidden where rank zero primes MTP.
+    getattr(model, "language_model", model).model._omlx_tp_group = group
     layers = list(model.layers)
     total = len(layers)
     for index, layer in enumerate(layers):

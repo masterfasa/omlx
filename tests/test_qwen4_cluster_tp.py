@@ -298,7 +298,7 @@ def build():
     return model
 
 mx.random.seed(7)
-prompt = mx.random.randint(2, 128, (40,)).tolist()
+prompt = mx.random.randint(2, 128, (600,)).tolist()
 limit = 24
 
 # Plain greedy decoding through the unsharded forward.
@@ -357,7 +357,10 @@ with (
     sync = _arm_cluster_mtp(model, group, rank, mx)
     assert sync is not None
     sync.control_plane = plane
-    gen = BatchGenerator(model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=limit)
+    # Several prefill chunks: rank zero primes MTP from each chunk's hidden.
+    gen = BatchGenerator(
+        model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=limit, prefill_step_size=128
+    )
     tokens = []
     try:
         gen.insert([prompt], max_tokens=[limit])
