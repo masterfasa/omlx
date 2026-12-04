@@ -2471,8 +2471,13 @@ def _head_input(model: Any, hidden: Any) -> Any:
     hidden_norm, Qwen4's raw hyper streams) mark themselves and receive the
     raw pre-norm trunk hidden.
     """
-    head_prenorm = getattr(model, "_omlx_mtp_head_prenorm", False) or getattr(
-        getattr(model, "_language_model", None), "_omlx_mtp_head_prenorm", False
+    head_prenorm = any(
+        getattr(candidate, "_omlx_mtp_head_prenorm", False)
+        for candidate in (
+            model,
+            getattr(model, "_language_model", None),
+            getattr(model, "language_model", None),
+        )
     )
     if _HEAD_HIDDEN_POST_NORM and not head_prenorm and hidden.ndim == 3:
         return _trunk_norm_module(model)(hidden)
