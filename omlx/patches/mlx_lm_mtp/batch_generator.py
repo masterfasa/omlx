@@ -412,6 +412,10 @@ def _model_has_mtp_module(model: Any) -> bool:
     inner = getattr(model, "language_model", model)
     if hasattr(inner, "mtp") and getattr(inner, "mtp", None) is not None:
         return True
+    # Qwen4 keeps its head on the root and reaches it through get_mtp_module.
+    head = getattr(inner, "get_mtp_module", None)
+    if callable(head) and head() is not None:
+        return True
     # A cluster rank without the head replays rank zero's drafts.
     sync = _cluster_mtp(model)
     return sync is not None and not sync.is_leader

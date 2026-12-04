@@ -218,8 +218,10 @@ def _arm_cluster_mtp(model: Any, group: Any, rank: int, mx: Any) -> Any:
 
     host = getattr(model, "language_model", model)
     if rank == 0:
+        # Qwen4 keeps its head on the root and reaches it through get_mtp_module.
+        head = getattr(host, "get_mtp_module", None)
         ready = bool(getattr(host, "_omlx_mtp_decode_enabled", False)) and (
-            getattr(host, "mtp", None) is not None
+            (head() if callable(head) else getattr(host, "mtp", None)) is not None
         )
     else:
         ready = bool(getattr(host, "_omlx_mtp_verify_only", False))
