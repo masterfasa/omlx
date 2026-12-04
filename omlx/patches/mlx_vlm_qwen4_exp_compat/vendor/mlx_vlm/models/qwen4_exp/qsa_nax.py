@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-unit (NAX) QSA main attention, one query per threadgroup.
+"""Tensor-unit (NAX) QSA main attention, one query (or dense pair) per threadgroup.
 
 Qwen4-Exp QSA lets every query attend its own top-512 four-token key blocks
 plus the zero-to-three token causal tail. Each threadgroup here is one
@@ -11,6 +11,11 @@ threadgroup walks the query's ascending selection list 8 blocks (32 keys) per
 step, then its tail block, so every step is exactly the query's own keys: no
 block unions, no per-row masks (only tail tokens past the query and the slots
 past the list are -inf).
+
+With 8 grouped heads (16 Q / 2 KV) half the tile would idle, so adjacent
+queries that still select every complete block (at most TOPK of them) share
+one threadgroup in a second launch (``PAIR``): their key lists agree except
+for at most the later query's one extra block, which the earlier query masks.
 
 Throughput: the key loop is latency bound, so the kernel keeps its register
 and threadgroup-memory footprint small for occupancy: Q is re-read from
@@ -78,7 +83,16 @@ _ATTN_SOURCE = r"""
     constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
     threadgroup float xchg[2][8 * 32];
 
-    const int tq = int(threadgroup_position_in_grid.x);
+    // PAIR: each threadgroup runs two adjacent dense queries (GQA == 8):
+    // rows 0..7 are query tqa's heads, rows 8..15 query tqb's. Both read
+    // tqb's block list, which in the dense regime (every complete block
+    // selected) is tqa's list plus at most tqa's tail block. Rows are
+    // numbered from this launch's first query, params[2].
+    const int g = int(threadgroup_position_in_grid.x);
+    const int row0 = params[2];
+    constexpr bool pair = PAIR != 0;
+    const int tqa = row0 + (pair ? 2 * g : g);
+    const int tqb = pair ? tqa + 1 : tqa;
     const int kvh = int(threadgroup_position_in_grid.y);
     const ushort dh = simdgroup_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
@@ -89,15 +103,23 @@ _ATTN_SOURCE = r"""
     const int q_offset = params[0];
     const int kL = params[1];
     const float scale2 = scale[0] * 1.44269504089f;
-    const int p = q_offset + tq;
-    const int complete = (p + 1) >> 2;
-    const int nsel = min(TOPK, complete);        // valid selected blocks
-    const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
-    const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
+    // Per row group i (rows fm, fm + 8): its query's selected blocks, tail
+    // tokens and block count. The tile walks tqb's blocks (U = U_b >= U_a).
+    int nsel_r[2], ntail_r[2], U_r[2];
+    UNROLL for (short i = 0; i < 2; ++i) {
+      const int p = q_offset + (i == 0 ? tqa : tqb);
+      const int c = (p + 1) >> 2;
+      nsel_r[i] = min(TOPK, c);                 // valid selected blocks
+      ntail_r[i] = p + 1 - (c << 2);            // 0..3 tail tokens
+      U_r[i] = nsel_r[i] + (ntail_r[i] > 0 ? 1 : 0);
+    }
+    const int complete = (q_offset + tqb + 1) >> 2;
+    const int nsel = nsel_r[1];
+    const int U = U_r[1];                        // blocks: selection, then tail
     const int nsteps = (U + SB - 1) / SB;
-    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const bool r1_ok = pair || fm + 8 < GQA;     // row fm + 8 is a real head
     const int h0 = kvh * GQA + fm;
-    const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
+    const int h1 = kvh * GQA + (pair ? fm : (r1_ok ? fm + 8 : fm));
 
     // Strides (elements): q [1, H, Lq, D], k/v [1, KVH, kL, D]; the last dim is
     // contiguous and rows are 16-byte aligned. Head dims are permuted per lane:
@@ -110,9 +132,9 @@ _ATTN_SOURCE = r"""
     const short fcol = 2 * fn;
     const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
     const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
-    const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
-    const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tq * sql + dh * 128 + fcol;
-    const device int* blk = sel + size_t(tq) * TOPK;
+    const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tqa * sql + dh * 128 + fcol;
+    const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tqb * sql + dh * 128 + fcol;
+    const device int* blk = sel + size_t(tqb) * TOPK;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -149,7 +171,7 @@ _ATTN_SOURCE = r"""
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
     auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
     int nrow_b[4];
-    int ncol_n[2];
+    int ncol_n[2][2];
     auto fetch = [&](int u0) {
       UNROLL for (short r = 0; r < 4; ++r) {
         const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
@@ -157,7 +179,9 @@ _ATTN_SOURCE = r"""
       }
       UNROLL for (short f = 0; f < 2; ++f) {
         const int u = u0 + 4 * f + (fn >> 2);
-        ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+        UNROLL for (short i = 0; i < 2; ++i) {
+          ncol_n[f][i] = u < nsel_r[i] ? 4 : (u < U_r[i] ? ntail_r[i] : 0);
+        }
       }
     };
     fetch(0);
@@ -170,9 +194,10 @@ _ATTN_SOURCE = r"""
       UNROLL for (short r = 0; r < 4; ++r) {
         krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
       }
-      int nvis[2];
+      int nvis[2][2];
       UNROLL for (short f = 0; f < 2; ++f) {
-        nvis[f] = ncol_n[f];
+        nvis[f][0] = ncol_n[f][0];
+        nvis[f][1] = ncol_n[f][1];
       }
       if (step + 1 < nsteps) {
         fetch((step + 1) * SB);
@@ -230,9 +255,8 @@ _ATTN_SOURCE = r"""
       // tokens of one block; the first nvis of them are visible.
       UNROLL for (short f = 0; f < 2; ++f) {
         UNROLL for (short j = 0; j < 4; ++j) {
-          const bool ok = j < nvis[f];
-          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
-          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
+          s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY;
+          s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY;
         }
       }
       // Online softmax per row (rows fm and fm + 8 of the fragments).
@@ -329,7 +353,8 @@ _ATTN_SOURCE = r"""
         continue;
       }
       const float rr = 1.0f / sum_s[i];
-      device bfloat* o = (device bfloat*)out + (size_t(tq) * (2 * GQA) + (i == 0 ? h0 : h1)) * D + dh * 128 + fcol;
+      const int tqo = (i == 0 ? tqa : tqb) - row0;
+      device bfloat* o = (device bfloat*)out + (size_t(tqo) * (2 * GQA) + (i == 0 ? h0 : h1)) * D + dh * 128 + fcol;
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         vec<bfloat, 8> w;
         UNROLL for (short j = 0; j < 4; ++j) {
@@ -368,6 +393,33 @@ def _attn_kernel():
     )
 
 
+# Pair dense queries only where they fill the tile: two GQA = 8 head groups.
+PAIR_DENSE_QUERIES = True
+
+
+def dense_query_pairs(lq: int, q_offset: int, gqa: int) -> int:
+    """Leading query pairs (2 g, 2 g + 1) that one threadgroup runs together.
+
+    A query at row p with at most TOPK complete blocks selects every one of
+    them (the selection is ascending and holds min(TOPK, complete) blocks), so
+    adjacent such queries walk the same keys; the later one has at most one
+    more block, the earlier one's tail. Only GQA = 8 has room for two queries
+    in the 16-row tile.
+    """
+
+    if not PAIR_DENSE_QUERIES or gqa != 8:
+        return 0
+    # Pair g is dense when its later query p = q_offset + 2 g + 1 keeps
+    # (p + 1) // COMPRESS <= TOPK, i.e. p <= COMPRESS * (TOPK + 1) - 2.
+    last = COMPRESS * (TOPK + 1) - 2 - q_offset - 1
+    if last < 0:
+        return 0
+    pairs = min(lq // 2, last // 2 + 1)
+    # The paired rows run as a second launch joined by a copy, which only
+    # pays for itself while they are at least half of the launch.
+    return pairs if 4 * pairs >= lq else 0
+
+
 def sparse_gqa_attention(
     queries: mx.array,
     keys: mx.array,
@@ -396,25 +448,36 @@ def sparse_gqa_attention(
         sel = sel.astype(mx.int32)
     sel = mx.contiguous(sel)
     pt, terms = _PV_MODES[PV_MODE]
-    params = mx.array([q_offset, kl], dtype=mx.int32)
-    (out,) = _attn_kernel()(
-        inputs=[
-            queries,
-            keys,
-            values,
-            sel,
-            params,
-            mx.array([scale], dtype=mx.float32),
-        ],
-        template=[
-            ("GQA", gqa),
-            ("TOPK", TOPK),
-            ("PT", pt),
-            ("PV_TERMS", terms),
-        ],
-        grid=(lq * 64, keys.shape[1], 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
-        output_dtypes=[queries.dtype],
-    )
-    return out
+    npairs = dense_query_pairs(lq, q_offset, gqa)
+    scale_arr = mx.array([scale], dtype=mx.float32)
+
+    def launch(row0: int, rows: int, pair: bool) -> mx.array:
+        (out,) = _attn_kernel()(
+            inputs=[
+                queries,
+                keys,
+                values,
+                sel,
+                mx.array([q_offset, kl, row0], dtype=mx.int32),
+                scale_arr,
+            ],
+            template=[
+                ("GQA", gqa),
+                ("TOPK", TOPK),
+                ("PT", pt),
+                ("PV_TERMS", terms),
+                ("PAIR", int(pair)),
+            ],
+            grid=((rows // 2 if pair else rows) * 64, keys.shape[1], 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(1, rows, queries.shape[1], HEAD_DIM)],
+            output_dtypes=[queries.dtype],
+        )
+        return out
+
+    if not npairs:
+        return launch(0, lq, False)
+    dense = launch(0, 2 * npairs, True)
+    if 2 * npairs == lq:
+        return dense
+    return mx.concatenate([dense, launch(2 * npairs, lq - 2 * npairs, False)], axis=1)
