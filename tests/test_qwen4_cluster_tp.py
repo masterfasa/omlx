@@ -163,6 +163,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 group = mx.distributed.init(backend="ring", strict=True)
+from omlx.cluster.inference_worker import _validate_loaded_stage
+from omlx.cluster.planner import PipelineAssignment
 from omlx.cluster.tensor_strategies import apply_tensor_strategy
 from omlx.patches.qwen4_mlx_lm import apply_qwen4_mlx_lm_patch
 assert apply_qwen4_mlx_lm_patch()
@@ -226,6 +228,12 @@ for bits in (None, 4):
     model = build(bits)
     before = held_bytes(model)
     assert apply_tensor_strategy(model, group, mx_module=mx) == "qwen4"
+    # The check a cluster rank runs on its loaded model before serving.
+    _validate_loaded_stage(model, PipelineAssignment(
+        node_id="n", rank=group.rank(), start_layer=0, end_layer=len(model.layers),
+        layer_weight_bytes=0, fixed_weight_bytes=0, reserve_bytes=0, capacity_bytes=1,
+        tensor_parallel_rank=group.rank(), tensor_parallel_size=2,
+    ))
     after = held_bytes(model)
     # Each rank holds half the PLE rows, experts and attention, never all of them.
     for kind in ("ple", "experts", "attention"):
