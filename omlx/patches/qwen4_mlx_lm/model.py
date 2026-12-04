@@ -79,6 +79,11 @@ class Model(nn.Module):
         return self.language_model.rollback_speculative_cache(*args)
 
     @property
+    def model(self) -> Any:
+        """The decoder, where mlx-lm and the cluster worker read ``layers``."""
+        return self.language_model.model
+
+    @property
     def layers(self) -> list:
         return self.language_model.model.layers
 
