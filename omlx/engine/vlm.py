@@ -1208,6 +1208,16 @@ def _force_minimax_m3_moe_sanitize_on_load(model_dir: Path):
         _minimax_m3_vl._sanitize_moe_weights = original_sanitize_moe_weights
 
 
+def _image_cache_hashes(model_type: str | None, images: list[Any]) -> list[str]:
+    """Cumulative prefix-cache hashes of ``images`` for ``model_type``."""
+    hashes = image_hash_prefixes(images)
+    if is_qwen4_exp_model_type(model_type):
+        # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
+        # A new image key keeps those cached blocks from being restored.
+        hashes = [f"{h}:mrope-hw" for h in hashes]
+    return hashes
+
+
 @contextlib.contextmanager
 def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
     """Run vendored-model key sanitization before quantization selection.
@@ -4234,11 +4244,7 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
-        if model_type == QWEN4_EXP_MODEL_TYPE:
-            # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
-            # A new image key keeps those cached blocks from being restored.
-            cumulative_hashes = [f"{h}:mrope-hw" for h in cumulative_hashes]
+        cumulative_hashes = _image_cache_hashes(model_type, images)
 
         # Normalize audio to numpy float32 arrays expected by processor.
         # Request-facing string paths are rejected before this point; remaining
