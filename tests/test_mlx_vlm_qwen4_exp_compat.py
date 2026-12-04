@@ -510,6 +510,95 @@ def test_qwen4_resident_ple_fuses_packed_shards_exactly():
     assert mx.array_equal(actual, expected).item()
 
 
+GIB = 1024**3
+
+
+@pytest.mark.parametrize(
+    "model_gib, ple_gib, physical_gib, fits",
+    [
+        (35, 12, 64, True),  # Qwen4-35B-A3B oQ4e on a 64 GB Mac
+        (35, 12, 128, True),
+        (150, 30, 128, False),  # a 30 GB PLE beside a 150 GB model
+        (40, 30, 64, False),  # a 30 GB PLE on a 64 GB Mac
+    ],
+)
+def test_qwen4_ple_fusion_gate_is_sized_from_the_model(
+    model_gib, ple_gib, physical_gib, fits
+):
+    assert (
+        qwen4_language.ple_fusion_fits(
+            model_bytes=model_gib * GIB,
+            ple_bytes=ple_gib * GIB,
+            physical_memory=physical_gib * GIB,
+        )
+        is fits
+    )
+
+
+def _resident_ple_model(embedding):
+    ple_embedding = nn.Module()
+    ple_embedding.ngram_embedding = embedding
+    ple_embedding.layer_idx = 0
+    layer = nn.Module()
+    layer.ple = nn.Module()
+    layer.ple.ple_embedding = ple_embedding
+    model = nn.Module()
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    model.language_model.model.layers = [layer]
+    # The rest of the model, so the gate sees more than the PLE table.
+    model.dense = mx.zeros((3 * 12 * 8 * 64 // 2,), dtype=mx.uint8)
+    return model
+
+
+@pytest.mark.parametrize(
+    "headroom, floor, fuses",
+    [
+        (1, None, True),  # model + PLE copy just fits under the 85% gate
+        (-1, None, False),  # one byte short: stays sharded
+        (-1, 1, True),  # an explicit floor below physical memory still fuses
+        (1, 1 << 62, False),  # an explicit floor above it still refuses
+    ],
+)
+def test_qwen4_resident_ple_fusion_follows_the_size_gate(
+    monkeypatch, headroom, floor, fuses
+):
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    mx.random.seed(46)
+    embedding = ShardedEmbedding((11, 11) + (10,) * 10, 64)
+    embedding.shards = [
+        nn.QuantizedEmbedding.from_embedding(
+            shard, group_size=32, bits=4, mode="affine"
+        )
+        for shard in embedding.shards
+    ]
+    model = _resident_ple_model(embedding)
+    ranges = ((0, 30), (30, 70), (70, 122))
+    indices = mx.array(
+        [[[3, 31, 121], [10, 41, 70], [29, 69, 99]]], dtype=mx.int64
+    )
+    expected = embedding._windowed_lookup(indices, ranges)
+    assert expected is not None
+    expected = expected * embedding.weight_scale
+    mx.eval(expected)
+
+    needed = sum(
+        v.nbytes for _, v in tree_flatten(model.parameters())
+    ) + sum(v.nbytes for _, v in tree_flatten(embedding.shards))
+    physical = int(needed / 0.85) + headroom
+    monkeypatch.setattr(qwen4_language, "_PLE_RUNTIME_MODE", "resident")
+    monkeypatch.setattr(qwen4_language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(qwen4_language, "_physical_memory", lambda: physical)
+
+    kwargs = {} if floor is None else {"minimum_physical_memory": floor}
+    assert qwen4_language.fuse_resident_ple_embeddings(model, **kwargs) == int(fuses)
+    assert (embedding.shards == []) is fuses
+    actual = embedding(indices, ranges)
+    mx.eval(actual)
+    assert mx.array_equal(actual, expected).item()
+
+
 def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, caplog):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
