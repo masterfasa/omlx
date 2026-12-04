@@ -1711,3 +1711,37 @@ def test_batch_gather_rows_below_the_crossover_keep_the_dense_path(monkeypatch):
         pair.attention._gathered_batch_paddings(x, mask, pair.fast, None, None, False)
         is None
     )
+
+
+@pytest.mark.parametrize("scores", ["random", "ties", "zeros", "nan"])
+@pytest.mark.parametrize("length", [1, 4])
+def test_batched_selection_kernel_matches_the_mlx_ops(monkeypatch, scores, length):
+    """One launch for every query of a left-padded batch selects exactly what
+    argpartition + sort picks: score ties by index, +0 scores above blocks a
+    query cannot see yet, NaN on top, and rows below the crossover."""
+    rng = np.random.default_rng(len(scores) + length)
+    batch, blocks, ratio = 3, 1500, 4
+    iq = rng.standard_normal((batch, 4, length, 128))
+    keys = rng.standard_normal((batch, blocks, 128))
+    if scores == "ties":
+        keys = keys[:, rng.integers(0, 5, blocks)]
+    elif scores == "zeros":
+        iq, keys = np.abs(iq), -np.abs(keys)
+        keys[:, rng.integers(0, blocks, 200)] *= -1
+    elif scores == "nan":
+        keys[:, rng.integers(0, blocks, 4)] = np.nan
+    width = blocks * ratio + 2
+    # Full width, mid padding, and a row below the 512-block crossover.
+    first = np.array([width, width - 1234, 1100]) - length + 1
+    visible = mx.array(first[:, None] + np.arange(length)[None], dtype=mx.int32)
+    args = (mx.array(iq, dtype=mx.float32), mx.array(keys, dtype=mx.float32), visible)
+    kwargs = dict(compress_ratio=ratio, block_topk=512, indexer_head_dim=128)
+
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_VALIDATED", set())
+    fused = qsa_fast.batched_causal_block_selection(*args, **kwargs)
+    assert any(sig[0] == "batched" for sig in qsa_fast._DECODE_SELECT_VALIDATED)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_DISABLED", True)
+    reference = qsa_fast.batched_causal_block_selection(*args, **kwargs)
+    mx.eval(fused, reference)
+    for got, want in zip(fused, reference):
+        assert got.dtype == want.dtype and mx.array_equal(got, want).item()
