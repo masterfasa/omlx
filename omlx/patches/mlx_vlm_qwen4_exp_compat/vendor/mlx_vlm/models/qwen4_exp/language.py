@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
 from omlx.memory_monitor import qwen4_gathered_prefill_route
 from omlx.memory_monitor import (
@@ -158,6 +159,10 @@ def get_mtp_runtime() -> Qwen4ExpMTPRuntime:
     return _MTP_RUNTIME
 
 
+def _physical_memory() -> int:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
 def resolve_ple_runtime_mode(
     requested: str, *, checkpoint_bytes: int, physical_memory: int
 ) -> str:
@@ -181,7 +186,7 @@ def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> st
         path.stat().st_size
         for path in compute_path.glob("*.safetensors")
     )
-    physical_memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    physical_memory = _physical_memory()
     _PLE_RUNTIME_MODE = resolve_ple_runtime_mode(
         requested,
         checkpoint_bytes=checkpoint_bytes,
@@ -4382,6 +4387,9 @@ class ShardedEmbedding(nn.Module):
         mx.eval(*arrays)
         self.fused = fused
         self.shards = []
+        # Views bound by earlier windowed lookups would keep the old shards alive.
+        for name in ("_window_layout", "_window_offsets", "_bound_shards"):
+            self.pop(name, None)
         return True
 
 
@@ -4421,22 +4429,46 @@ def _droppable_ple_shards(layer_idx: int) -> list | None:
     return [SimpleNamespace(**shards[i]) for i in sorted(shards)]
 
 
+# Share of physical memory the fusion's worst-case peak may reach: the whole
+# model plus a second copy of every PLE table being joined.
+_PLE_FUSION_MEMORY_FRACTION = 0.85
+
+
+def _array_bytes(tree) -> int:
+    """Bytes of every array in ``tree``, without evaluating lazy arrays."""
+    return sum(
+        value.nbytes for _, value in tree_flatten(tree) if isinstance(value, mx.array)
+    )
+
+
+def ple_fusion_fits(
+    *, model_bytes: int, ple_bytes: int, physical_memory: int
+) -> bool:
+    """Whether joining ``ple_bytes`` of PLE shards fits next to the model.
+
+    The join's worst case holds the model (old shards included) and a joined
+    copy of the PLE tables at once: the loader may still own materialized
+    shards, and a checkpoint without an index joins the installed shards.
+    """
+    return model_bytes + ple_bytes <= physical_memory * _PLE_FUSION_MEMORY_FRACTION
+
+
 def fuse_resident_ple_embeddings(
     model: nn.Module,
     *,
-    minimum_physical_memory: int = 192 * 1024**3,
+    minimum_physical_memory: int | None = None,
 ) -> int:
-    """Fuse resident affine PLE shards only where the temporary peak is safe."""
+    """Fuse resident affine PLE shards only where the temporary peak is safe.
+
+    By default the gate is sized from the model itself (``ple_fusion_fits``).
+    An explicit ``minimum_physical_memory`` replaces it with a fixed floor.
+    """
 
     if get_ple_runtime_mode() != "resident":
         return 0
-    physical_memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    if physical_memory < minimum_physical_memory:
-        return 0
-
-    fused = 0
     language_model = getattr(model, "language_model", None)
     layers = getattr(getattr(language_model, "model", None), "layers", ())
+    candidates = []
     for layer in layers:
         ple = getattr(layer, "ple", None)
         embedding = getattr(
@@ -4444,8 +4476,38 @@ def fuse_resident_ple_embeddings(
             "ngram_embedding",
             None,
         )
-        if type(embedding) is ShardedEmbedding and embedding.fuse_quantized_shards(
-            partial(_droppable_ple_shards, ple.ple_embedding.layer_idx)
+        if type(embedding) is ShardedEmbedding:
+            candidates.append((embedding, ple.ple_embedding.layer_idx))
+    if not candidates:
+        return 0
+
+    physical_memory = _physical_memory()
+    if minimum_physical_memory is not None:
+        if physical_memory < minimum_physical_memory:
+            return 0
+    else:
+        ple_bytes = sum(_array_bytes(embedding.shards) for embedding, _ in candidates)
+        model_bytes = _array_bytes(model.parameters())
+        if not ple_fusion_fits(
+            model_bytes=model_bytes,
+            ple_bytes=ple_bytes,
+            physical_memory=physical_memory,
+        ):
+            logger.info(
+                "Kept Qwen4-Exp PLE sharded: fusing needs %.1f GiB "
+                "(model %.1f GiB + PLE copy %.1f GiB), over %.0f%% of %.1f GiB",
+                (model_bytes + ple_bytes) / 1024**3,
+                model_bytes / 1024**3,
+                ple_bytes / 1024**3,
+                _PLE_FUSION_MEMORY_FRACTION * 100,
+                physical_memory / 1024**3,
+            )
+            return 0
+
+    fused = 0
+    for embedding, layer_idx in candidates:
+        if embedding.fuse_quantized_shards(
+            partial(_droppable_ple_shards, layer_idx)
         ):
             fused += 1
     if fused:
