@@ -791,13 +791,30 @@ def _tensor_parallel_divisors(config: dict[str, Any]) -> tuple[int, ...]:
     model_type = config.get("model_type")
     if model_type == "deepseek_v41":
         return _deepseek_v41_tensor_divisors(config, heads)
-    if model_type in {"qwen3_next", "qwen3_next_moe", "qwen3_5", "qwen3_5_moe"}:
+    if model_type in {
+        "qwen3_next",
+        "qwen3_next_moe",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen4_moe",
+        "qwen4_exp",
+    }:
         values.extend(
             (
                 _config_int(config, "linear_num_key_heads", 1),
                 _config_int(config, "linear_num_value_heads", 1),
             )
         )
+    if model_type in {"qwen4_moe", "qwen4_exp"}:
+        # Expert projections split their intermediate axis evenly, which for a
+        # quantized checkpoint must land on quantization-group boundaries.
+        quant = config.get("quantization")
+        group_size = _config_int(quant, "group_size", 0) if isinstance(quant, dict) else 0
+        if group_size:
+            for key in ("moe_intermediate_size", "shared_expert_intermediate_size"):
+                width = _config_int(config, key, 0, maximum=1_000_000)
+                if width:
+                    values.append(max(width // group_size, 1))
     if model_type in _VOCAB_SPLIT_HEAD_DEFAULT_TIED:
         # These strategies split an untied lm_head over the vocabulary.
         text = config.get("text_config")
