@@ -13,9 +13,10 @@ replace most of them with the same float operations in the same order:
   YaRN attention scaling it follows mlx-vlm's eager MRoPE, which serves YaRN.
   Its arithmetic does not depend on the GPU, so prefill rows use it on every
   GPU (``prep_ready``).
-* ``dense_sdpa_gate``: MLX 0.32.2's vector SDPA plan of each row -- the
-  one-pass kernel below 1024 keys, the two-pass kernel with 128 partitions
-  from 1024 keys (Apple 'd' GPUs) -- then MLX's multiply by the gate's
+* ``dense_sdpa_gate``: MLX 0.32's vector SDPA plan of each row -- the
+  one-pass kernel below 1024 keys, the two-pass kernel from 1024 keys with
+  MLX's partition count for the GPU class (``_partitions``: 128 on Apple 'd'
+  GPUs; 64, 128 or 256 on 's' GPUs) -- then MLX's multiply by the gate's
   sigmoid (``mx.sigmoid`` itself: a transcribed exp/divide rounds
   differently). The one-pass kernel's 32 per-simdgroup key chains of a head
   run in separate simdgroups spread over the GPU (MLX keeps them in one
@@ -42,9 +43,9 @@ _DISABLED = False
 MAX_ROWS = 16
 # MLX's vector SDPA: one pass below this many keys on 'd'/'s' GPUs.
 _TWO_PASS_KEYS = 1024
-# MLX's two-pass partition count for 12 query heads per KV head below 16K keys.
-_TWO_PASS_BLOCKS = 128
-_TWO_PASS_MAX_KEYS = 16384
+# MLX's two-pass partition counts per GPU class for a row of 6+ query heads
+# per KV head (sdpa_vector_2pass's n_simds), as far as they are transcribed.
+_PARTITIONS = {"d": (128,), "s": (64, 128, 256)}
 # One-pass chains: query heads per simdgroup, simdgroups per threadgroup
 # (both chains load four keys ahead: _CHAIN_MACROS).
 _ONE_PASS_HPT = 2
@@ -507,19 +508,37 @@ def _thread_limited_gpu() -> bool:
 def rows_available() -> bool:
     """Whether the fused decode/verify attention rows can run on this GPU at
     all (layers still check their own shapes): off after a kernel failure."""
-    return not _DISABLED and _gpu_class() == "d" and not _thread_limited_gpu()
+    return not _DISABLED and _gpu_class() in _PARTITIONS and not _thread_limited_gpu()
+
+
+def _partitions(keys: int) -> int | None:
+    """MLX 0.32's sdpa_vector_2pass partition count for one row of 6+ query
+    heads per KV head seeing ``keys`` (>= 1024) keys; None past the
+    transcribed range or on another GPU class."""
+    gpu = _gpu_class()
+    if gpu == "d":
+        return 128 if keys < 16384 else None
+    if gpu == "s":
+        if keys <= 1024:
+            return 64
+        if keys <= 8192:
+            return 128
+        if keys <= 32768:
+            return 256
+    return None
 
 
 def row_plan(first_keys: int, last_keys: int) -> int | None:
-    """MLX 0.32.2's vector SDPA plan shared by rows seeing ``first_keys`` to
-    ``last_keys`` keys (12 query heads per KV head, one row per call, 'd'
-    GPU): 1 (one pass), 2 (two passes, 128 partitions), or None when the rows
-    straddle a plan boundary or leave the transcribed range."""
+    """MLX 0.32's vector SDPA plan shared by rows seeing ``first_keys`` to
+    ``last_keys`` keys (6+ query heads per KV head, one row per call): 1 (one
+    pass), the two-pass partition count (``_partitions``), or None when the
+    rows straddle a plan boundary or leave the transcribed range."""
     if last_keys < _TWO_PASS_KEYS:
         return 1
-    if first_keys >= _TWO_PASS_KEYS and last_keys < _TWO_PASS_MAX_KEYS:
-        return 2
-    return None
+    if first_keys < _TWO_PASS_KEYS:
+        return None
+    blocks = _partitions(first_keys)
+    return blocks if blocks is not None and blocks == _partitions(last_keys) else None
 
 
 def prep_qk(
@@ -583,7 +602,8 @@ def dense_sdpa_gate(
     ([1, H, R, D], row-contiguous) over the cache views ``keys``/``values``
     ([1, KVH, N, D], unit stride along D; row ``r`` sees ``N - R + r + 1``
     keys), as ``[R, H * D]``; ``gate`` is ``[R, H * D]`` (MLX's sigmoid of the
-    gate projection) and ``plan`` is ``row_plan``'s."""
+    gate projection) and ``plan`` is ``row_plan``'s: 1, or the two-pass
+    partition count."""
     _, heads, rows, head_dim = queries.shape
     kv_heads = keys.shape[1]
     gqa = heads // kv_heads
@@ -613,7 +633,7 @@ def dense_sdpa_gate(
             output_shapes=[(rows, heads * head_dim)],
             output_dtypes=[dtype],
         )[0]
-    blocks = _TWO_PASS_BLOCKS
+    blocks = plan
     partials, sums, maxs = _kernel("two_chains")(
         inputs=[queries, keys, values, n_keys, scale_array],
         template=[("T", dtype), ("D", head_dim), ("GQA", gqa), ("BLOCKS", blocks)],
@@ -694,10 +714,11 @@ def prep_ready(
 def ready(dtype, heads: int, kv_heads: int, head_dim: int, rotary_dim: int, pos_ndim: int) -> bool:
     """Whether the decode kernels serve this layout: ``prep_ready``'s, and
     the one-pass chains need the query heads of a KV head in pairs, the
-    transcribed plans 12+ of them on a 'd' GPU. Each specialization runs once
-    on tiny inputs first; a compile or launch failure turns the kernels off."""
+    transcribed plans 6+ of them on a 'd' or 's' GPU. Each specialization
+    runs once on tiny inputs first; a compile or launch failure turns the
+    kernels off."""
     global _DISABLED
-    if _gpu_class() != "d" or _thread_limited_gpu() or not prep_ready(
+    if _gpu_class() not in _PARTITIONS or _thread_limited_gpu() or not prep_ready(
         dtype, heads, kv_heads, head_dim, rotary_dim, pos_ndim
     ):
         return False
@@ -715,7 +736,7 @@ def ready(dtype, heads: int, kv_heads: int, head_dim: int, rotary_dim: int, pos_
         gate = mx.ones((1, heads * head_dim), dtype=dtype)
         outs = [
             dense_sdpa_gate(queries, cache[..., :2, :], cache[..., :2, :], gate, 0.0625, plan)
-            for plan in (1, 2)
+            for plan in (1, *_PARTITIONS[_gpu_class()])
         ]
         mx.eval(queries, keys, *outs)
     except Exception:
