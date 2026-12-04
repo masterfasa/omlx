@@ -43,7 +43,8 @@ q35_language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
 q35_verifier = importlib.import_module("mlx_vlm.models.qwen3_5.speculative_verifier")
 
 requires_kernels = pytest.mark.skipif(
-    attn_fused._gpu_class() != "d", reason="MLX's vector SDPA plan is transcribed for 'd' GPUs"
+    attn_fused._gpu_class() not in attn_fused._PARTITIONS or attn_fused._thread_limited_gpu(),
+    reason="MLX's vector SDPA plan is transcribed for 'd' and 's' GPUs",
 )
 
 
@@ -272,7 +273,7 @@ def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
 # window (_row_exact_masked_verify) keep the indexer's selection and the
 # selected-keys SDPA around the fused projections, norms and MRoPE.
 @requires_kernels
-@pytest.mark.parametrize("context", [2060, 24000])
+@pytest.mark.parametrize("context", [2060, 5000, 24000])
 def test_masked_rows_equal_mlx_path(monkeypatch, context):
     attn = _attention(seed=7)
     cache = _prefill_chunked(attn, context, seed=8)
@@ -300,6 +301,19 @@ def test_yarn_masked_rows_equal_mlx_path(monkeypatch):
     for rows in (1, 4, 16):
         assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (13,)) == [rows]
 
+
+# qwen4_moe's attention: 16 query heads per 2 KV heads (GQA 8), dense below
+# the budget and masked past it, decode and an MTP verify window.
+_MOE_CONFIG = dataclasses.replace(_CONFIG, num_attention_heads=16)
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [700, 1500, 5000])
+def test_moe_geometry_rows_equal_mlx_path(monkeypatch, context):
+    attn = _attention(seed=3, config=_MOE_CONFIG)
+    cache = _prefill_chunked(attn, context, seed=4)
+    for rows in (1, 4):
+        assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
 
 def test_fused_verify_rollback_then_decode_matches_mlx(monkeypatch):
     """Accept one draft of a four-row window, roll the rest back, decode on."""
@@ -343,26 +357,31 @@ def _mlx_sdpa_gate(queries, keys, values, gate, scale):
 
 
 # FP32 end to end: every accumulation order shows in the output. Key counts
-# cover one pass (1..1023, partial last chain groups) and two passes (1024+).
+# cover one pass (1..1023, partial last chain groups) and two passes (1024+:
+# on 's' GPUs 64 partitions at 1024, 128 through 8192, 256 past it), for
+# qwen4_exp's 24 query heads per 2 KV heads and qwen4_moe's 16.
 @requires_kernels
-@pytest.mark.parametrize("keys", [1, 5, 33, 130, 1000, 1023, 1024, 1027, 1500, 2051])
+@pytest.mark.parametrize(
+    "keys", [1, 5, 33, 130, 1000, 1023, 1024, 1027, 1500, 2051, 5000, 8192, 8195, 12000]
+)
 @pytest.mark.parametrize("rows", [1, 3, 4, 8, 16])
 @pytest.mark.parametrize("spread", [1.0, 6.0])
-def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
+@pytest.mark.parametrize("heads", [24, 16])
+def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread, heads):
     if keys < rows:
         pytest.skip("fewer keys than rows")
     plan = attn_fused.row_plan(keys - rows + 1, keys)
     if plan is None:
         pytest.skip("rows straddle a plan boundary")
     mx.random.seed(keys * 16 + rows)
-    capacity = 2304
+    capacity = max(2304, keys + 256)
     key_buffer = mx.random.normal((1, 2, capacity, 256)) * spread
     value_buffer = mx.random.normal((1, 2, capacity, 256))
-    queries = mx.random.normal((1, 24, rows, 256))
-    gate = mx.random.normal((rows, 24 * 256)) * 4
+    queries = mx.random.normal((1, heads, rows, 256))
+    gate = mx.random.normal((rows, heads * 256)) * 4
     k = key_buffer[..., :keys, :]
     v = value_buffer[..., :keys, :]
-    assert attn_fused.ready(mx.float32, 24, 2, 256, 64, 3)
+    assert attn_fused.ready(mx.float32, heads, 2, 256, 64, 3)
     got = attn_fused.dense_sdpa_gate(queries, k, v, mx.sigmoid(gate), 0.0625, plan)
     want = _mlx_sdpa_gate(queries, k, v, gate, 0.0625)
     assert _bit_equal(got, want)
