@@ -4994,6 +4994,16 @@ class Qwen4ExpModel(nn.Module):
             )
 
         if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+            if (
+                getattr(self, "_omlx_tp_group", None) is not None
+                and inputs is not None
+                and inputs.shape[1] > 1
+            ):
+                # Rank zero's MTP priming evaluates this hidden for every prefill
+                # chunk, and it depends on the last layer's all_sums. Ranks
+                # without the head would drop it, leaving rank zero waiting on
+                # a collective nobody joins, so every rank evaluates it here.
+                mx.async_eval(hidden_states)
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
             host = host_ref() if host_ref is not None else None
             if host is not None:
