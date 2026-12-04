@@ -613,6 +613,67 @@ def _config_model_type(model_path: str | Path) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _arm_qwen4_exp_runtime(model_name: str, model_settings: Any) -> None:
+    """Bind Qwen4-Exp's PLE storage and Lightning MTP for one load.
+
+    The single-node VLM loader and a cluster rank (an mlx-lm server) arm it
+    the same way. The planner passes no settings and must not get here: it
+    would rebind the process-wide runtime of a model the server is loading.
+    """
+    from ..patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
+
+    mtp_requested = bool(
+        model_settings is not None and getattr(model_settings, "mtp_enabled", False)
+    )
+    has_mtp_weights = _checkpoint_has_mtp_weights(model_name)
+    mtp_active = mtp_requested and has_mtp_weights
+    if mtp_requested and not has_mtp_weights:
+        logger.warning(
+            "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "
+            "MTP tensors were found",
+            model_name,
+        )
+
+    from ..patches.mlx_lm_mtp import (
+        apply_mlx_lm_mtp_patch,
+        set_mtp_active,
+        set_mtp_depth,
+    )
+
+    set_mtp_active(mtp_active)
+    depth = (
+        getattr(model_settings, "mtp_adaptive_max_depth", None)
+        if model_settings is not None
+        else None
+    )
+    fixed = getattr(model_settings, "mtp_fixed_depth", None)
+    # Qwen4-Exp uses the same adaptive draft-depth controller as the
+    # general Lightning MTP path.  A single MTP hidden layer can be
+    # chained autoregressively, so default to the validated max depth 3.
+    if fixed:
+        set_mtp_depth(int(fixed), fixed=True)
+    else:
+        set_mtp_depth(int(depth) if depth else 3)
+    if mtp_active and not apply_mlx_lm_mtp_patch():
+        logger.warning(
+            "Qwen4-Exp Lightning MTP dispatch patch failed for %s; "
+            "speculative decoding will remain inactive",
+            model_name,
+        )
+        set_mtp_active(False)
+        mtp_active = False
+    configure_qwen4_exp_runtime(
+        model_name,
+        mode=(
+            "mmap"
+            if model_settings is not None
+            and getattr(model_settings, "qwen4_ple_ssd_offload", False)
+            else "resident" if model_settings is not None else None
+        ),
+        mtp_enabled=mtp_active,
+    )
+
+
 def maybe_apply_pre_load_patches(
     model_name: str,
     model_settings: Any | None = None,
@@ -914,6 +975,15 @@ def maybe_apply_pre_load_patches(
         if apply_minimax_m3_mlx_lm_patch():
             logger.info("MiniMax-M3 mlx-lm registration applied for %s", model_name)
 
+    if not for_vlm and model_type in {"qwen4_moe", "qwen4_exp"}:
+        # Same reason as MiniMax-M3: cluster ranks are mlx-lm servers.
+        from ..patches.qwen4_mlx_lm import apply_qwen4_mlx_lm_patch
+
+        if apply_qwen4_mlx_lm_patch():
+            logger.info("Qwen4 mlx-lm registration applied for %s", model_name)
+        if model_settings is not None:
+            _arm_qwen4_exp_runtime(model_name, model_settings)
+
     if not for_vlm and model_type == "glm5_next":
         # Same reason as MiniMax-M3: cluster ranks are mlx-lm servers.
         from ..patches.glm5_next_mlx_lm import apply_glm5_next_mlx_lm_patch
@@ -970,7 +1040,6 @@ def maybe_apply_pre_load_patches(
     if for_vlm and is_qwen4_exp_model_type(model_type):
         from ..patches.mlx_vlm_qwen4_exp_compat import (
             apply_mlx_vlm_qwen4_exp_compat_patch,
-            configure_qwen4_exp_runtime,
         )
 
         if apply_mlx_vlm_qwen4_exp_compat_patch():
@@ -978,56 +1047,7 @@ def maybe_apply_pre_load_patches(
                 "Qwen4-Exp mlx-vlm compatibility patch applied for %s",
                 model_name,
             )
-        mtp_requested = bool(
-            model_settings is not None and getattr(model_settings, "mtp_enabled", False)
-        )
-        has_mtp_weights = _checkpoint_has_mtp_weights(model_name)
-        mtp_active = mtp_requested and has_mtp_weights
-        if mtp_requested and not has_mtp_weights:
-            logger.warning(
-                "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "
-                "MTP tensors were found",
-                model_name,
-            )
-
-        from ..patches.mlx_lm_mtp import (
-            apply_mlx_lm_mtp_patch,
-            set_mtp_active,
-            set_mtp_depth,
-        )
-
-        set_mtp_active(mtp_active)
-        depth = (
-            getattr(model_settings, "mtp_adaptive_max_depth", None)
-            if model_settings is not None
-            else None
-        )
-        fixed = getattr(model_settings, "mtp_fixed_depth", None)
-        # Qwen4-Exp uses the same adaptive draft-depth controller as the
-        # general Lightning MTP path.  A single MTP hidden layer can be
-        # chained autoregressively, so default to the validated max depth 3.
-        if fixed:
-            set_mtp_depth(int(fixed), fixed=True)
-        else:
-            set_mtp_depth(int(depth) if depth else 3)
-        if mtp_active and not apply_mlx_lm_mtp_patch():
-            logger.warning(
-                "Qwen4-Exp Lightning MTP dispatch patch failed for %s; "
-                "speculative decoding will remain inactive",
-                model_name,
-            )
-            set_mtp_active(False)
-            mtp_active = False
-        configure_qwen4_exp_runtime(
-            model_name,
-            mode=(
-                "mmap"
-                if model_settings is not None
-                and getattr(model_settings, "qwen4_ple_ssd_offload", False)
-                else "resident" if model_settings is not None else None
-            ),
-            mtp_enabled=mtp_active,
-        )
+        _arm_qwen4_exp_runtime(model_name, model_settings)
 
     if for_vlm and model_type == "glm5_next":
         from ..patches.mlx_vlm_glm5_next_compat import (

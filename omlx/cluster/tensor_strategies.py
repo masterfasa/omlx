@@ -68,6 +68,11 @@ MINISTRAL3 = TensorStrategy(
     model_types=("ministral3",),
     source="MLX-LM's Ministral 3 shard() per layer, with the lm_head split once",
 )
+QWEN4 = TensorStrategy(
+    name="qwen4",
+    model_types=("qwen4_moe", "qwen4_exp"),
+    source="oMLX adapter for the vendored Qwen4 GDN, QSA, MoE and PLE layers",
+)
 MUSE_SPARK = TensorStrategy(
     name="muse_spark",
     model_types=("muse_spark",),
@@ -852,6 +857,123 @@ def _shard_ministral3(
     _shard_layers(list(model.model.layers), shard_layer, mx, progress, MINISTRAL3)
 
 
+def _ple_rank_rows(table: Any, group: Any, mx: Any) -> Any:
+    """This rank's contiguous run of a row-sharded Qwen4 PLE table.
+
+    A row the rank does not hold reads as zero and the ranks sum the lookups,
+    so each value comes from exactly one rank and the sum is exact. Shards the
+    rank drops are never read from disk.
+    """
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    if type(table) is not ShardedEmbedding or getattr(table, "fused", None) is not None:
+        raise ValueError(
+            "Qwen4 tensor parallelism needs the resident, unjoined PLE table"
+        )
+    size, rank = int(group.size()), int(group.rank())
+    lo, hi = _uneven_group_ranges(len(table.shards), size)[rank]
+    held = ShardedEmbedding(table.shard_sizes[lo:hi], table.dims)
+    held.shards = table.shards[lo:hi]
+    held.weight_scale = table.weight_scale
+    held.fuse_quantized_shards()
+    first, last = table.shard_offsets[lo], table.shard_offsets[hi]
+
+    class RankRows(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.held = held
+
+        def __call__(self, indices: Any) -> Any:
+            local = indices - first
+            mine = (local >= 0) & (local < last - first)
+            values = self.held(mx.where(mine, local, 0))
+            values = mx.where(mine[..., None], values, mx.zeros_like(values))
+            return mx.distributed.all_sum(values, group=group)
+
+    return RankRows()
+
+
+@_register(QWEN4)
+def _shard_qwen4(
+    model: Any,
+    group: Any,
+    mx: Any,
+    progress: ProgressCallback | None,
+) -> None:
+    # Projections are sliced in place: the verify paths call their kernels
+    # directly, which would skip a sharded linear's all_sum. Each decoder layer
+    # sums its attention and MLP branches instead (``sharding_group``). The
+    # QSA indexer, routers, hyper-connections, embeddings and the lm_head stay
+    # whole; Lightning MTP drafts on rank zero alone.
+    from mlx.nn.layers.distributed import shard_inplace
+
+    size = int(group.size())
+    rank = int(group.rank())
+
+    def shard_layer(layer: Any) -> None:
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            _require_divisible(gdn.num_k_heads, size, "linear key heads")
+            _require_divisible(gdn.num_v_heads, size, "linear value heads")
+            key_dim = gdn.key_dim
+            # q | k | v channels, each split by heads.
+            segments = [key_dim, 2 * key_dim]
+            shard_inplace(gdn.conv1d, lambda _p, _w: (0, segments), group=group)
+            gdn.conv1d.groups //= size
+            shard_inplace(
+                gdn.in_proj_qkv, "all-to-sharded", segments=segments, group=group
+            )
+            for projection in (gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a):
+                shard_inplace(projection, "all-to-sharded", group=group)
+            shard_inplace(gdn.out_proj, "sharded-to-all", group=group)
+            gdn.dt_bias = mx.contiguous(mx.split(gdn.dt_bias, size)[rank])
+            gdn.A_log = mx.contiguous(mx.split(gdn.A_log, size)[rank])
+            gdn.num_k_heads //= size
+            gdn.num_v_heads //= size
+            gdn.key_dim //= size
+            gdn.value_dim //= size
+            gdn.conv_dim //= size
+        else:
+            attention = layer.self_attn
+            _require_divisible(attention.num_attention_heads, size, "attention heads")
+            _require_divisible(attention.num_key_value_heads, size, "KV heads")
+            for projection in (attention.q_proj, attention.k_proj, attention.v_proj):
+                shard_inplace(projection, "all-to-sharded", group=group)
+            shard_inplace(attention.o_proj, "sharded-to-all", group=group)
+            attention.num_attention_heads //= size
+            attention.num_key_value_heads //= size
+        mlp = layer.mlp
+        for block in (mlp.switch_mlp, mlp.shared_expert):
+            shard_inplace(block.gate_proj, "all-to-sharded", group=group)
+            shard_inplace(block.up_proj, "all-to-sharded", group=group)
+            shard_inplace(block.down_proj, "sharded-to-all", group=group)
+        layer.sharding_group = group
+
+    # Every rank evaluates the trunk's final hidden where rank zero primes MTP.
+    getattr(model, "language_model", model).model._omlx_tp_group = group
+    layers = list(model.layers)
+    total = len(layers)
+    for index, layer in enumerate(layers):
+        if "ple" in layer:
+            # Before the layer is materialized, so the rows a rank drops stay on disk.
+            embedding = layer.ple.ple_embedding
+            embedding.ngram_embedding = _ple_rank_rows(
+                embedding.ngram_embedding, group, mx
+            )
+        mx.eval(layer.parameters())
+        shard_layer(layer)
+        mx.eval(layer.parameters())
+        mx.clear_cache()
+        _emit(
+            progress,
+            strategy=QWEN4.name,
+            layer=index,
+            loaded=index + 1,
+            total=total,
+        )
+
+
 @_register(MUSE_SPARK)
 def _shard_muse_spark(
     model: Any,
@@ -920,6 +1042,7 @@ __all__ = [
     "NEMOTRON_H",
     "QWEN3_5",
     "QWEN3_NEXT",
+    "QWEN4",
     "TensorStrategy",
     "apply_tensor_strategy",
     "native_shard_is_layer_local",

@@ -4894,6 +4894,11 @@ def _hc_write(hyper_input, branch, weights):
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
+    # Set by the cluster's tensor strategy. Each rank's attention and MLP
+    # branches are then partial sums, added here because the verify paths
+    # call the projections' kernels directly rather than the modules.
+    sharding_group = None
+
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
         self.is_linear = config.layer_types[layer_idx] == "linear_attention"
@@ -4962,6 +4967,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 position_ids=position_ids,
                 target_verify=target_verify,
             )
+        group = self.sharding_group
+        if group is not None:
+            branch = mx.distributed.all_sum(branch, group=group)
         mixed, hyper_input, injection_weights = self["mlp_hyper_connection"](
             hyper_input,
             target_verify=target_verify,
@@ -4969,6 +4977,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         mlp = self["mlp"]
         branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)
+        if group is not None:
+            branch = mx.distributed.all_sum(branch, group=group)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
@@ -5074,6 +5084,16 @@ class Qwen4ExpModel(nn.Module):
             )
 
         if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+            if (
+                getattr(self, "_omlx_tp_group", None) is not None
+                and inputs is not None
+                and inputs.shape[1] > 1
+            ):
+                # Rank zero's MTP priming evaluates this hidden for every prefill
+                # chunk, and it depends on the last layer's all_sums. Ranks
+                # without the head would drop it, leaving rank zero waiting on
+                # a collective nobody joins, so every rank evaluates it here.
+                mx.async_eval(hidden_states)
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
             host = host_ref() if host_ref is not None else None
             if host is not None:

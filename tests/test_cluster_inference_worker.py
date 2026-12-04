@@ -207,35 +207,44 @@ def test_distributed_protocol_leaves_other_model_families_untouched(tmp_path):
     assert tokenizer._tool_call_start == "<tool_call>"
 
 
-def test_eager_load_graph_is_visible_to_mlx_lm_generation_thread():
-    """Regression for ``no Stream(gpu, N) in current thread`` on first prompt."""
+def test_eager_load_graph_is_visible_to_mlx_lm_generation_thread(tmp_path):
+    """Regression for ``no Stream(gpu|cpu, N) in current thread`` on first prompt.
+
+    The checkpoint read stays lazy, as a tensor the rank never evaluated
+    before serving does: ``mx.load`` builds it on the CPU's default stream.
+    """
 
     import mlx.core as mx
 
-    previous = mx.default_stream(mx.default_device())
-    stream = _cross_thread_generation_stream(mx)
+    weights = tmp_path / "w.safetensors"
+    mx.save_safetensors(str(weights), {"w": mx.arange(4, dtype=mx.float32)})
+    previous = [mx.default_stream(mx.default_device()), mx.default_stream(mx.cpu)]
+    streams = _cross_thread_generation_stream(mx)
     lazy_value = mx.arange(4) + 1
-    observed: list[list[int]] = []
+    lazy_read = mx.load(str(weights))["w"] * 2
+    observed: list[list] = []
 
     class FakeResponseGenerator:
         def _generate(self):
-            mx.eval(lazy_value)
+            mx.eval(lazy_value, lazy_read)
             observed.append(lazy_value.tolist())
+            observed.append(lazy_read.tolist())
 
     original = FakeResponseGenerator._generate
     try:
         with _bind_generation_thread_stream(
             FakeResponseGenerator,
             mx,
-            stream,
+            streams,
         ):
             worker = threading.Thread(target=FakeResponseGenerator()._generate)
             worker.start()
             worker.join()
     finally:
-        mx.set_default_stream(previous)
+        for stream in previous:
+            mx.set_default_stream(stream)
 
-    assert observed == [[1, 2, 3, 4]]
+    assert observed == [[1, 2, 3, 4], [0.0, 2.0, 4.0, 6.0]]
     assert FakeResponseGenerator._generate is original
 
 

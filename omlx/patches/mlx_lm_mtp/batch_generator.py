@@ -410,6 +410,10 @@ def _model_has_mtp_module(model: Any) -> bool:
     inner = getattr(model, "language_model", model)
     if hasattr(inner, "mtp") and getattr(inner, "mtp", None) is not None:
         return True
+    # Qwen4 keeps its head on the root and reaches it through get_mtp_module.
+    head = getattr(inner, "get_mtp_module", None)
+    if callable(head) and head() is not None:
+        return True
     # A cluster rank without the head replays rank zero's drafts.
     sync = _cluster_mtp(model)
     return sync is not None and not sync.is_leader
@@ -2467,8 +2471,13 @@ def _head_input(model: Any, hidden: Any) -> Any:
     hidden_norm, Qwen4's raw hyper streams) mark themselves and receive the
     raw pre-norm trunk hidden.
     """
-    head_prenorm = getattr(model, "_omlx_mtp_head_prenorm", False) or getattr(
-        getattr(model, "_language_model", None), "_omlx_mtp_head_prenorm", False
+    head_prenorm = any(
+        getattr(candidate, "_omlx_mtp_head_prenorm", False)
+        for candidate in (
+            model,
+            getattr(model, "_language_model", None),
+            getattr(model, "language_model", None),
+        )
     )
     if _HEAD_HIDDEN_POST_NORM and not head_prenorm and hidden.ndim == 3:
         return _trunk_norm_module(model)(hidden)
