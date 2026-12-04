@@ -176,3 +176,19 @@ def test_qwen4_exp_loader_uses_explicit_ple_ssd_offload_setting(tmp_path):
         for_vlm=True,
     )
     assert get_ple_runtime_mode() == "mmap"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "versioned"),
+    [("qwen4_exp", True), ("qwen4_moe", True), ("qwen3_5", False)],
+)
+def test_qwen4_image_cache_key_is_versioned_for_every_qwen4_type(
+    monkeypatch, model_type, versioned
+):
+    """Image KV from 0.8.0/0.8.1 lacks the h/w MRoPE axes. Every Qwen4 type
+    needs the versioned key, or those stale blocks are restored."""
+    monkeypatch.setattr(vlm_module, "image_hash_prefixes", lambda _images: ["h"])
+
+    hashes = vlm_module._image_cache_hashes(model_type, ["img"])
+
+    assert hashes == (["h:mrope-hw"] if versioned else ["h"])
