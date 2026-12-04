@@ -955,6 +955,10 @@ def _two_pass_blocks(n_simds: int, keys: int) -> int | None:
         if keys < 65536:
             return 512
         return 1024
+    # MLX runs 64/128 partitions on 's' through 8192 keys, but there the QSA
+    # selection keeps most keys and skipping the rest does not pay: measured
+    # on M5 Pro, this kernel is 3-12% slower than MLX's dense SDPA at 3K-6K
+    # keys (qwen4_exp and qwen4_moe), so it starts where MLX takes 256.
     if gpu == "s" and n_simds > 4 and keys > 8192:
         if keys <= 32768:
             return 256

@@ -1159,8 +1159,10 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
     ],
 )
 @pytest.mark.parametrize("kind", ["qsa", "sparse_head", "all"])
-def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
-    if qsa_fast._two_pass_blocks(12, key_len) is None:
+# qwen4_exp's 24 query heads per 2 KV heads, qwen4_moe's 16.
+@pytest.mark.parametrize("query_heads", [24, 16])
+def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind, query_heads):
+    if qsa_fast._two_pass_blocks(query_heads // 2, key_len) is None:
         assert qsa_fast._gpu_class() != "d" and not (
             qsa_fast._gpu_class() == "s" and key_len > 8192
         )
@@ -1171,7 +1173,9 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(mx.bfloat16)
     values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(mx.bfloat16)
     keys, values = keys[:, :, :key_len], values[:, :, :key_len]
-    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(mx.bfloat16)
+    queries = (4 * mx.random.normal((1, query_heads, 1, 256), key=mx.random.key(3))).astype(
+        mx.bfloat16
+    )
     selected = np.zeros(key_len, dtype=bool)
     if kind == "qsa":
         blocks = key_len // RATIO
