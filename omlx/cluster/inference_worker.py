@@ -113,35 +113,44 @@ def _wait_for_serve_release(
         sleep(min(0.05, remaining))
 
 
-def _cross_thread_generation_stream(mx: Any) -> Any:
-    """Create the one MLX stream used by both rank loading and generation.
+def _cross_thread_generation_stream(mx: Any) -> tuple[Any, ...]:
+    """Create the MLX streams used by both rank loading and generation.
 
     ``mlx_lm.server.ResponseGenerator`` performs generation on a background
     thread. A regular MLX stream exists only on the thread that created it, so
     eagerly loading and validating a distributed model on the rank's main
     thread leaves lazy graph nodes referring to a stream that the generation
     thread cannot see. MLX 0.32's thread-unsafe stream is deliberately the
-    cross-thread variant; the worker serializes model work on this one stream.
+    cross-thread variant; the worker serializes model work on these streams.
+
+    The CPU device needs one too: ``mx.load`` reads on the CPU's default
+    stream, so a tensor still lazy after loading is otherwise evaluated on the
+    generation thread against a CPU stream it cannot see.
     """
 
     stream = mx.new_thread_unsafe_stream(mx.default_device())
     mx.set_default_stream(stream)
-    return stream
+    if stream.device == mx.cpu:
+        return (stream,)
+    cpu_stream = mx.new_thread_unsafe_stream(mx.cpu)
+    mx.set_default_stream(cpu_stream)
+    return (stream, cpu_stream)
 
 
 @contextmanager
 def _bind_generation_thread_stream(
     response_generator_type: Any,
     mx: Any,
-    stream: Any,
+    streams: tuple[Any, ...],
 ):
-    """Install the rank's cross-thread stream before MLX-LM starts decoding."""
+    """Install the rank's cross-thread streams before MLX-LM starts decoding."""
 
     original_generate = response_generator_type._generate
 
     @wraps(original_generate)
     def generate_on_rank_stream(instance: Any) -> Any:
-        mx.set_default_stream(stream)
+        for stream in streams:
+            mx.set_default_stream(stream)
         return original_generate(instance)
 
     response_generator_type._generate = generate_on_rank_stream
@@ -1448,7 +1457,7 @@ def run_worker(args: argparse.Namespace) -> int:
     # The model is intentionally loaded before the HTTP server is started so
     # readiness can validate resident weights. Keep that eager load and
     # MLX-LM's later generation thread on a single cross-thread stream.
-    generation_stream = _cross_thread_generation_stream(mx)
+    generation_streams = _cross_thread_generation_stream(mx)
 
     plan_hash, assignments, performance_profiles, tensor_parallel_size = (
         decode_worker_contract(args.plan)
@@ -1789,7 +1798,7 @@ def run_worker(args: argparse.Namespace) -> int:
                     _bind_generation_thread_stream(
                         ResponseGenerator,
                         mx,
-                        generation_stream,
+                        generation_streams,
                     ),
                     _install_thinking_budget_support(
                         mlx_server,
