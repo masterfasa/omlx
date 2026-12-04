@@ -674,6 +674,43 @@ def _arm_qwen4_exp_runtime(model_name: str, model_settings: Any) -> None:
     )
 
 
+_REMOTE_CODE_CONFIGS = (
+    "config.json",
+    "tokenizer_config.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+)
+
+
+def _checkpoint_ships_remote_code(model_path: str | Path) -> bool:
+    """True when any of the checkpoint's configs maps a class to its own code."""
+    root = Path(model_path)
+    for name in _REMOTE_CODE_CONFIGS:
+        try:
+            config = json.loads((root / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(config, dict) and config.get("auto_map"):
+            return True
+    return False
+
+
+def _install_torch_stub_for_remote_code(model_path: str | Path) -> None:
+    """Install the torch stub before transformers imports a checkpoint's code.
+
+    transformers imports every package a remote-code file names before it
+    loads the file, function-local imports included. Qwen4's tokenizer names
+    ``xgrammar``, and xgrammar imports torch at import time, so without the
+    stub a torch-free install cannot load the tokenizer at all. A no-op when
+    real torch is installed.
+    """
+    if not _checkpoint_ships_remote_code(model_path):
+        return
+    from .._torch_stub import install as install_torch_stub
+
+    install_torch_stub()
+
+
 def maybe_apply_pre_load_patches(
     model_name: str,
     model_settings: Any | None = None,
@@ -727,6 +764,7 @@ def maybe_apply_pre_load_patches(
     # Before any patch captures a model class's load_weights (see the Bonsai
     # note below). The hook only acts on weights that hold oQh tensors.
     install_load_hook()
+    _install_torch_stub_for_remote_code(model_name)
 
     if model_settings is not None:
         validate_moe_expert_offload(
