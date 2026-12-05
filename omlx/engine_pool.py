@@ -16,12 +16,17 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import hashlib
 import json
 import logging
+import os
+import re
+import socket
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -426,6 +431,10 @@ class EngineEntry:
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
     load_failure_at: float | None = None
+    # lane-harden: consecutive failed loads (drives the retry backoff) and the id of the
+    # failure EPISODE (first failure -> next successful load): one alert envelope per episode.
+    load_failure_count: int = 0
+    failure_episode_id: str | None = None
 
 
 class EnginePool:
@@ -590,7 +599,7 @@ class EnginePool:
 
             deployment = getattr(entry.engine, "deployment", None)
             return deployment if isinstance(deployment, ClusterDeployment) else None
-        registry = self._cluster_registry
+        registry = getattr(self, "_cluster_registry", None)
         if registry is None or entry.engine_type not in _CLUSTER_ENGINE_TYPES:
             return None
         return registry.get_for_model(entry.model_path)
@@ -951,6 +960,10 @@ class EnginePool:
         """Resolve requested/forced Qwen4 PLE mmap mode for this process."""
 
         if not is_qwen4_exp_model_type(entry.config_model_type):
+            return False, False, None
+        # Distributed ranks shard the checkpoint across nodes and perform
+        # per-rank admission; Qwen4 tensor parallelism requires resident PLE.
+        if self._distributed_deployment_for_entry(entry) is not None:
             return False, False, None
         try:
             from .patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -1656,6 +1669,8 @@ class EnginePool:
                 # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
             else:
+                if existing is not None:
+                    self._cancel_bg_retry_task(existing)
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
                     model_id=model_id,
@@ -1694,6 +1709,7 @@ class EnginePool:
             and not self._entries[mid].is_loading
         ]
         for mid in stale:
+            self._cancel_bg_retry_task(self._entries[mid])
             del self._entries[mid]
         if gguf_root is not None:
             # Loaded models keep their folder until they unload.
@@ -1964,7 +1980,7 @@ class EnginePool:
             raise RuntimeError(
                 f"cluster model '{model_id}' is still loaded and cannot be removed"
             )
-        registry = self._cluster_registry
+        registry = getattr(self, "_cluster_registry", None)
         if registry is not None and registry.get_for_model(entry.model_path) is not None:
             return False
         del self._entries[model_id]
@@ -2007,15 +2023,150 @@ class EnginePool:
             )
             self._clear_load_failure(entry)
 
+    @staticmethod
+    def _cancel_bg_retry_task(entry: EngineEntry) -> None:
+        task = getattr(entry, "_bg_retry_task", None)
+        if task is None or task.done():
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+
     def _clear_load_failure(self, entry: EngineEntry) -> None:
         entry.load_failed = False
         entry.load_failure_message = None
         entry.load_failure_at = None
+        entry.load_failure_count = 0
+        entry.failure_episode_id = None
+        self._cancel_bg_retry_task(entry)
+
+    @staticmethod
+    def _load_failure_backoff(entry: EngineEntry) -> float:
+        """Bounded retry backoff for a cached load failure: 30 s, 120 s, then 600 s (cap)."""
+        count = entry.load_failure_count
+        if count <= 1:
+            return 30.0
+        if count == 2:
+            return 120.0
+        return 600.0
+
+    def _emit_load_failure_envelope(self, entry: EngineEntry) -> None:
+        """Append ONE fleet-envelope alert (SCHEMA.md) for this failure episode to the lane log."""
+        msg = entry.load_failure_message or ""
+        m = re.search(
+            r"(?:rank \d+ \((?P<host>[^)]+)\) )?needs (?P<need>[\d.]+) GiB but can admit (?P<admit>[\d.]+) GiB",
+            msg,
+        )
+        host = (m.group("host") if m else None) or os.environ.get(
+            "HOST_NAME", socket.gethostname().split(".")[0]
+        )
+        envelope = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "kind": "alert",
+            "severity": "error",
+            "property": "kit",
+            "component": "omlx-lane",
+            "msg": f"Model '{entry.model_id}' failed to load: {msg}"[:500],
+            "id": entry.failure_episode_id,
+            "attrs": {
+                "need_gib": float(m.group("need")) if m else None,
+                "admit_gib": float(m.group("admit")) if m else None,
+                "host": host,
+                "model_id": entry.model_id,
+            },
+        }
+        log_path = os.environ.get(
+            "OMLX_LANE_LOG", os.path.expanduser("~/Library/Logs/teetra/omlx-lane.log")
+        )
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(envelope) + "\n")
+        except Exception as log_err:  # noqa: BLE001 - alerting must never break loading
+            logger.warning(
+                "Failed to write lane alert envelope to %s: %s", log_path, log_err
+            )
 
     def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
         entry.load_failed = True
         entry.load_failure_message = str(exc) or type(exc).__name__
         entry.load_failure_at = time.time()
+        entry.load_failure_count += 1
+        if entry.failure_episode_id is None:
+            # A new episode: the id is minted ONCE and survives every retry until a load succeeds.
+            seed = f"{entry.model_id}:{entry.load_failure_at}:{os.getpid()}"
+            entry.failure_episode_id = hashlib.sha256(seed.encode()).hexdigest()[:16]
+            self._emit_load_failure_envelope(entry)
+        self._schedule_background_retry(entry)
+
+    def _schedule_background_retry(self, entry: EngineEntry) -> None:
+        """Keep retrying a cached load failure with backoff WITHOUT any client request.
+
+        One task per entry, a loop (not a one-shot): it re-arms itself after every failed retry,
+        so a lane that nobody calls (the router marks it down) still heals when memory frees.
+        """
+        if self._shutting_down:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = getattr(entry, "_bg_retry_task", None)
+        if task is not None and not task.done():
+            return
+        model_id = entry.model_id
+
+        async def _runner() -> None:
+            try:
+                while not self._shutting_down:
+                    if self._entries.get(model_id) is not entry or entry.engine is not None:
+                        return
+                    if not entry.load_failed:
+                        if entry.failure_episode_id is None:
+                            return  # healed
+                        await asyncio.sleep(1.0)  # a request-path retry is in flight
+                        continue
+                    due = (entry.load_failure_at or 0.0) + self._load_failure_backoff(entry)
+                    await asyncio.sleep(max(1.0, due - time.time()))
+                    if entry.load_failed and not self._shutting_down:
+                        await self.retry_load(model_id)
+            finally:
+                entry._bg_retry_task = None
+
+        entry._bg_retry_task = loop.create_task(_runner())
+
+    async def retry_load(self, model_id: str) -> bool:
+        """Retry a cached load failure once its backoff elapsed. True when the model loaded."""
+        entry = self._entries.get(model_id)
+        if entry is None or not entry.load_failed:
+            return False
+        if getattr(entry, "_retrying", False):
+            return False
+        if (time.time() - (entry.load_failure_at or 0.0)) < self._load_failure_backoff(
+            entry
+        ):
+            return False
+        entry._retrying = True
+        logger.info(
+            "Retrying load for '%s' (failure count %d)", model_id, entry.load_failure_count
+        )
+        try:
+            entry.load_failed = False
+            await self.get_engine(model_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Retry load for '%s' failed: %s", model_id, exc)
+            if not entry.load_failed:
+                # get_engine marks (and counts) a cached failure itself; only an uncached
+                # error (e.g. admission refused before the load) is marked here, so ONE
+                # failed retry is ONE count.
+                self._mark_load_failure(entry, exc)
+            return False
+        finally:
+            entry._retrying = False
 
     def _raise_if_model_path_missing_locked(
         self, model_id: str, entry: EngineEntry
@@ -2038,16 +2189,30 @@ class EnginePool:
     def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
         if not entry.load_failed:
             return
+        backoff = self._load_failure_backoff(entry)
+        if (
+            entry.load_failure_at is not None
+            and (time.time() - entry.load_failure_at) >= backoff
+        ):
+            logger.info(
+                "Retrying load for '%s' after %.0fs backoff (failure count %d)",
+                model_id,
+                backoff,
+                entry.load_failure_count,
+            )
+            entry.load_failed = False
+            return
         detail = entry.load_failure_message or "previous load attempt failed"
         logger.warning(
-            "Skipping load retry for '%s' after cached failure: %s",
+            "Skipping load retry for '%s' after cached failure: %s (backoff %.0fs)",
             model_id,
             detail,
+            backoff,
         )
         raise ModelUnavailableError(
             model_id,
             f"Model '{model_id}' is unavailable after a previous load failure: {detail}. "
-            "Reload models after fixing the files to retry.",
+            f"Retrying after bounded backoff ({backoff:.0f}s).",
         )
 
     def set_pinned(self, model_id: str, pinned: bool) -> bool:
@@ -2108,7 +2273,7 @@ class EnginePool:
         # sessions and clients may have persisted one before the public model
         # ID was returned consistently. Accept an active deployment ID as a
         # compatibility alias while keeping /v1/models canonical.
-        registry = self._cluster_registry
+        registry = getattr(self, "_cluster_registry", None)
         if registry is not None:
             deployment = registry.get(model_id_or_alias)
             if deployment is not None:
@@ -4999,6 +5164,16 @@ class EnginePool:
         """Shutdown all engines gracefully."""
         self._shutting_down = True
         await self._stop_gpu_keep_warm()
+        bg_retry_tasks = [
+            task
+            for entry in self._entries.values()
+            if (task := getattr(entry, "_bg_retry_task", None)) is not None
+            and not task.done()
+        ]
+        for task in bg_retry_tasks:
+            task.cancel()
+        if bg_retry_tasks:
+            await asyncio.gather(*bg_retry_tasks, return_exceptions=True)
         reclaim_tasks = tuple(self._failed_load_reclaim_tasks)
         for task in reclaim_tasks:
             task.cancel()
