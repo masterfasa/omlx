@@ -151,3 +151,18 @@ def test_forced_status_logs_again_after_a_transition(tmp_path, caplog):
         pool._qwen4_ple_offload_status(entry, None)
 
     assert _forced_warnings(caplog) == 2
+
+
+def test_distributed_qwen4_does_not_force_ple_to_ssd(tmp_path, caplog):
+    """A distributed Qwen4 TP deployment shards PLE across ranks and must not
+    force single-node SSD offload against the coordinator ceiling."""
+    pool, entry, estimate = _qwen4_pool(tmp_path)
+    between_modes = (estimate.resident_bytes + estimate.mmap_bytes) // 2
+    pool._get_residency_ceiling = lambda: between_modes
+    pool._distributed_deployment_for_entry = lambda _entry: object()
+
+    with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
+        enabled, forced, returned_est = pool._qwen4_ple_offload_status(entry, None)
+
+    assert (enabled, forced, returned_est) == (False, False, None)
+    assert _forced_warnings(caplog) == 0

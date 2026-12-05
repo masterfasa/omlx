@@ -2613,6 +2613,8 @@ class DistributedJobSupervisor:
                         "reason": reason,
                     }
                 self._condition.notify_all()
+            if "MTP[" in line or "MTP path activated" in line:
+                logger.info("%s", line)
 
     def _wait_for_ready(self) -> dict[str, Any]:
         deadline = time.monotonic() + self.load_timeout
