@@ -3488,11 +3488,32 @@ async def health(response: Response):
             "current_model_memory": _server_state.engine_pool.current_model_memory,
         }
 
-    loading = not _server_state.pinned_preload_complete
-    if loading:
+    # lane-harden: dead = the DEFAULT model is not loaded AND its last load failed (a cached
+    # failure). An idle, cleanly unloaded model is healthy (the TTL unloads it; the next
+    # request loads it). While a retry load is in flight the answer is "loading". Scoped to
+    # the default model: another entry's failure says nothing about this server.
+    dead = False
+    retrying = False
+    pool = _server_state.engine_pool
+    entries = getattr(pool, "_entries", None) if pool is not None else None
+    default_entry = (
+        entries.get(_server_state.default_model)
+        if isinstance(entries, dict) and _server_state.default_model
+        else None
+    )
+    if default_entry is not None and default_entry.engine is None:
+        if default_entry.load_failed:
+            dead = True
+        elif getattr(default_entry, "failure_episode_id", None) is not None:
+            retrying = True
+    if pool_status is not None:
+        pool_status["load_failed"] = dead
+
+    loading = not _server_state.pinned_preload_complete or retrying
+    if loading or dead:
         response.status_code = 503
     return {
-        "status": "loading" if loading else "healthy",
+        "status": "dead" if dead else ("loading" if loading else "healthy"),
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,

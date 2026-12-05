@@ -2487,3 +2487,21 @@ def test_supervisor_local_stop_skips_remote_reaping(tmp_path, monkeypatch):
     )
     supervisor.stop(local_only=True)
     assert supervisor.process is None
+
+
+def test_supervisor_drain_forwards_mtp_stats_to_logger(tmp_path, caplog):
+    import logging
+
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(), preflight=False, state_dir=str(tmp_path)
+    )
+    lines = [
+        "noise line\n",
+        "2026-12-05 14:00:00,000 omlx.patches.mlx_lm_mtp.batch_generator MTP[1] finish=length tokens=512 cycles=280 tok/cycle=1.83 accept=230/410 (56.1%)\n",
+    ]
+    with caplog.at_level(logging.INFO, logger="omlx.cluster.launch"):
+        supervisor._drain(iter(lines), supervisor._stderr, parse_events=False)
+
+    mtp_records = [r.getMessage() for r in caplog.records if "MTP[1]" in r.getMessage()]
+    assert len(mtp_records) == 1
+    assert "accept=230/410" in mtp_records[0]

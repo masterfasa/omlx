@@ -529,6 +529,9 @@ raise SystemExit(2)
                 "*.jinja",
             ],
         )
+        from ..utils.model_loading import maybe_apply_pre_load_patches
+
+        await asyncio.to_thread(maybe_apply_pre_load_patches, str(metadata_path))
         config = await asyncio.to_thread(load_config, metadata_path)
         self._model_type = config.get("model_type")
         self._tokenizer = await asyncio.to_thread(
