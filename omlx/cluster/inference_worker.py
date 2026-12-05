@@ -217,6 +217,22 @@ def _mtp_load_settings(args: argparse.Namespace) -> SimpleNamespace | None:
     )
 
 
+def _configure_mtp_logging() -> None:
+    """Emit Lightning MTP stats to stderr so the coordinator supervisor logs them."""
+    mtp_logger = logging.getLogger("omlx.patches.mlx_lm_mtp.batch_generator")
+    mtp_logger.setLevel(logging.INFO)
+    if not any(
+        getattr(handler, "_omlx_worker_mtp_handler", False)
+        for handler in mtp_logger.handlers
+    ):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        handler._omlx_worker_mtp_handler = True  # type: ignore[attr-defined]
+        mtp_logger.addHandler(handler)
+    mtp_logger.propagate = False
+
+
 def _arm_cluster_mtp(model: Any, group: Any, rank: int, mx: Any) -> Any:
     """Give the loaded rank its Lightning MTP decision channel, or none at all.
 
@@ -1677,6 +1693,8 @@ def run_worker(args: argparse.Namespace) -> int:
                 if execution.mtp
                 else None
             )
+            if mtp_sync is not None and rank == 0:
+                _configure_mtp_logging()
             with (
                 install_runtime_optimizations(
                     provider.model,

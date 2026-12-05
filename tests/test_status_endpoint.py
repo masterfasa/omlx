@@ -122,6 +122,49 @@ class TestStatusEndpoint:
         data = resp.json()
         assert data["status"] == "healthy"
         assert data["engine_pool"]["final_ceiling"] == 0
+        assert data["engine_pool"]["load_failed"] is False
+
+    def test_health_reports_dead_and_loading_for_default_model_failure(self, client):
+        """Health exposes engine_pool.load_failed and 503 dead/loading for cached failures."""
+        from omlx.engine_pool import EngineEntry
+
+        entry = EngineEntry(
+            model_id="qwen4",
+            model_path="/tmp/qwen4",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+        )
+        pool = MagicMock(spec=[
+            "model_count", "loaded_model_count", "current_model_memory", "_entries",
+        ])
+        pool.model_count = 1
+        pool.loaded_model_count = 0
+        pool.current_model_memory = 0
+        pool._entries = {"qwen4": entry}
+        self._state.engine_pool = pool
+        self._state.default_model = "qwen4"
+
+        # Cleanly unloaded default model -> 200 healthy, load_failed=False
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "healthy"
+        assert resp.json()["engine_pool"]["load_failed"] is False
+
+        # Cached load failure -> 503 dead, load_failed=True
+        entry.load_failed = True
+        entry.failure_episode_id = "ep-1"
+        resp = client.get("/health")
+        assert resp.status_code == 503
+        assert resp.json()["status"] == "dead"
+        assert resp.json()["engine_pool"]["load_failed"] is True
+
+        # Retry in flight -> 503 loading, load_failed=False
+        entry.load_failed = False
+        resp = client.get("/health")
+        assert resp.status_code == 503
+        assert resp.json()["status"] == "loading"
+        assert resp.json()["engine_pool"]["load_failed"] is False
 
     def test_aggregates_active_waiting_requests(self, client):
         """Active/waiting request counts are summed across loaded engines."""
