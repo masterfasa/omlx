@@ -106,6 +106,19 @@ def test_8bit_rule_is_nax_only(monkeypatch):
         assert vq._verify_route(M, 6144, 5120, 8, 64, bf16) == "mma", M
 
 
+def test_6bit_lm_head_verify_rows_take_stock_qmv_nax(monkeypatch):
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    bf16 = mx.bfloat16
+    for M in range(6, 17):
+        assert vq._verify_route(M, 2048, 248320, 6, 64, bf16) is None, M
+    # Outside 6..16 rows and below lm_head width the 6-bit routes stay.
+    assert vq._verify_route(17, 2048, 248320, 6, 64, bf16) == "skinny"
+    assert vq._verify_route(8, 2048, 4096, 6, 64, bf16) is not None
+    assert vq._verify_route(10, 6144, 5120, 6, 64, bf16) == "skinny"
+    monkeypatch.setattr(vq, "is_nax_available", lambda: False)
+    assert vq._verify_route(10, 2048, 248320, 6, 64, bf16) is not None
+
+
 @needs_nax
 def test_armed_8bit_verify_rows_match_stock():
     assert vq.apply_verify_qmm_patch()
