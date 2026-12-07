@@ -1574,7 +1574,7 @@ raise SystemExit(2)
             raise DistributedInferenceError(
                 "rank-zero backend emitted invalid chat token counts"
             ) from exc
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
             self._cancel_backend_on_coordinator_cancel(request_id)
             raise
         except httpx.ReadTimeout as exc:
@@ -1856,7 +1856,7 @@ raise SystemExit(2)
             raise DistributedInferenceError(
                 "rank-zero backend emitted invalid token counts"
             ) from exc
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
             self._cancel_backend_on_coordinator_cancel(request_id)
             raise
         except httpx.ReadTimeout as exc:
@@ -2114,8 +2114,10 @@ raise SystemExit(2)
 
         ``asyncio.CancelledError`` is BaseException, so the httpx handlers
         never see a client disconnect: the rank keeps generating and the
-        batch slot stays occupied (#6061). The targeted cancel file is the
-        same step-boundary path ``abort_request`` uses.
+        batch slot stays occupied (#6061). A streaming consumer that closes
+        the generator early (``aclose()``) raises ``GeneratorExit`` at the
+        ``yield`` instead, which needs the same cancel. The targeted cancel
+        file is the same step-boundary path ``abort_request`` uses.
         """
 
         state = self._request_states.get(request_id)
