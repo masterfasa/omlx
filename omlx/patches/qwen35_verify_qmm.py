@@ -1594,6 +1594,16 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
+    # Stock qmv_nax also reads a 6-bit lm_head-wide projection at 6..16 rows
+    # faster than sg8 (6-8) and skinny (9-16): 1.10-1.21x on an M5 Pro at
+    # K 2048. Narrower 6-bit outputs were not measured and keep their routes.
+    if (
+        int(bits) == 6
+        and int(N) >= _MIN_ROUTE_N
+        and 6 <= int(rows) <= 16
+        and stock_qmv_nax(K, N, bits)
+    ):
+        return None
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
         if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
             return None
