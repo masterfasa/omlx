@@ -1583,3 +1583,34 @@ async def test_distributed_cancelled_stream_writes_rank_cancel(tmp_path):
     payload = json.loads((tmp_path / "engine-test-cancel.json").read_text())
     assert payload["scope"] == "requests"
     assert len(payload["request_ids"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_distributed_closed_stream_writes_rank_cancel(tmp_path):
+    """A consumer that closes the stream after the first output (a client
+    disconnect through ``aclose()``) raises GeneratorExit at the yield, not
+    CancelledError: the rank must still be told to stop."""
+    events = [
+        {"choices": [{"text": "A", "finish_reason": None}]},
+        {"choices": [{"text": "B", "finish_reason": None}]},
+    ]
+    content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+
+    def handler(request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=content
+        )
+
+    engine = _ready_engine(handler)
+    engine._supervisor.state_dir = str(tmp_path)
+    stream = engine.stream_generate("hello")
+    try:
+        first = await stream.__anext__()
+        assert first.new_text == "A"
+        await stream.aclose()
+    finally:
+        await engine._client.aclose()
+
+    payload = json.loads((tmp_path / "engine-test-cancel.json").read_text())
+    assert payload["scope"] == "requests"
+    assert len(payload["request_ids"]) == 1
