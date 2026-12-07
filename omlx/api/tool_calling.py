@@ -956,15 +956,17 @@ def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
     return "".join(out)
 
 
+# ``function_results`` is the tool-output echo, never a call container: a
+# payload wrapped in it is not repaired, unwrapped or parsed as a call.
 _DROPPED_LT_CONTAINER_RE = re.compile(
-    r"(<tool_call>\s*)(?=(?:function_calls|function_results|function)[\w.-]*[>=])"
+    r"(<tool_call>\s*)(?=(?!function_results)function[\w.-]*[>=])"
 )
-_CONTAINER_OPENS_RE = re.compile(
-    r"<(?:function_calls|function_results)[\w.-]*>"
-)
-_CONTAINER_CLOSES_RE = re.compile(
-    r"</(?:function_calls|function_results)[\w.-]*>"
-)
+_CONTAINER_CLOSES_RE = re.compile(r"</function_calls>")
+# Only the payload's own edges: a container tag inside an argument value
+# (code being written, a quoted transcript) must survive byte for byte.
+_LEADING_CONTAINER_OPEN_RE = re.compile(r"\A\s*<function_calls>")
+_TRAILING_CONTAINER_CLOSE_RE = re.compile(r"</function_calls>\s*\Z")
+_RESULTS_CONTAINER_RE = re.compile(r"\A\s*<function_results[\w.-]*>")
 
 
 def _repair_dropped_container_opens(text: str) -> str:
@@ -997,7 +999,11 @@ def _repair_dropped_container_opens(text: str) -> str:
         if 0 <= close_at < bound:
             pos = close_at + len("</tool_call>")
             continue
-        container_close = _CONTAINER_CLOSES_RE.search(text, open_at, bound)
+        # The envelope's own container close is the last one before the
+        # bound; an earlier one can only be argument text.
+        container_close = None
+        for container_close in _CONTAINER_CLOSES_RE.finditer(text, open_at, bound):
+            pass
         if container_close is None:
             break
         out.append(text[pos : container_close.end()])
@@ -1068,8 +1074,10 @@ def _parse_xml_tool_calls(
         # Unwrap <function_calls>/<function_results> containers (#5972): the
         # envelope is <tool_call>, so the inner wrapper only shifts the
         # payload's dialect, which the branches below already tolerate.
-        content = _CONTAINER_OPENS_RE.sub("", content)
-        content = _CONTAINER_CLOSES_RE.sub("", content).strip()
+        if _RESULTS_CONTAINER_RE.match(content):
+            continue
+        content = _LEADING_CONTAINER_OPEN_RE.sub("", content, count=1)
+        content = _TRAILING_CONTAINER_CLOSE_RE.sub("", content, count=1).strip()
         try:
             # Try JSON format first: {"name": "func", "arguments": {...}}
             parsed = json.loads(content, strict=False)
@@ -1157,9 +1165,10 @@ def _parse_xml_tool_calls(
             func_name = (element_match or bare_json_match).group(1)
             body = (element_match or bare_json_match).group(2)
             # Prose wrappers like <result>...</result> must not become calls:
-            # require a declared tool name when tools are known.
+            # these forms carry no call marker of their own, so the name must
+            # be a declared tool (no tools declared means no call).
             registered = _extract_tool_names(tools) if tools else set()
-            if registered and func_name not in registered:
+            if func_name not in registered:
                 continue
             props = _tool_param_properties(func_name, tools)
             arguments = None
@@ -1188,8 +1197,6 @@ def _parse_xml_tool_calls(
                         arguments[pm.group(1)] = _coerce_param_value(
                             pm.group(2).strip(), pm.group(1), props, func_name
                         )
-            if not registered and not arguments:
-                continue
             _built = _build_tool_call(func_name, arguments)
             if _built is not None:
                 tool_calls.append(_built)
