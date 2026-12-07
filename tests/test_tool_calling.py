@@ -6207,14 +6207,81 @@ class TestDroppedContainerDialect5972:
         }
         assert cleaned == ""
 
-    def test_function_results_container_variant(self):
-        text = (
+    WRITE_TOOL = {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+            },
+        },
+    }
+
+    @pytest.mark.parametrize(
+        "text",
+        [
             '<tool_call>function_results><invoke name="cron">'
             '<parameter name="action">disable</parameter>'
-            "</invoke></function_results>"
-        )
+            "</invoke></function_results>",
+            '<tool_call><function_results><invoke name="cron">'
+            '<parameter name="action">disable</parameter>'
+            "</invoke></function_results></tool_call>",
+        ],
+    )
+    def test_function_results_container_is_not_a_call(self, text):
+        """function_results echoes a tool's output; replaying it as a call
+        would run the tool again."""
         _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
-        assert calls[0].function.name == "cron"
+        assert calls is None
+
+    @pytest.mark.parametrize("dropped", [False, True])
+    def test_container_tags_inside_argument_values_survive(self, dropped):
+        """Only the payload's edges are unwrapped: container tags inside an
+        argument value are data and come through byte for byte."""
+        value = (
+            "x = '<function_calls>'\n"
+            "y = '</function_calls>'\n"
+            "z = '<function_results>ok</function_results>'"
+        )
+        body = (
+            '<invoke name="write_file">'
+            '<parameter name="path">a.py</parameter>'
+            f'<parameter name="content">{value}</parameter>'
+            "</invoke>"
+        )
+        text = (
+            f"<tool_call>function_calls>{body}</function_calls>"
+            if dropped
+            else f"<tool_call><function_calls>{body}</function_calls></tool_call>"
+        )
+        cleaned, calls = _parse_xml_tool_calls(text, [self.WRITE_TOOL])
+        assert calls is not None and len(calls) == 1
+        assert json.loads(calls[0].function.arguments) == {
+            "path": "a.py",
+            "content": value,
+        }
+        assert cleaned == ""
+
+    @pytest.mark.parametrize(
+        ("text", "tools"),
+        [
+            ('<tool_call><cron>{"action": "x"}</cron></tool_call>', None),
+            ('<tool_call>function_calls>cron>{"action": "x"}</function_calls>', None),
+            ('<tool_call>function_calls>rm_rf>{"path": "/"}</function_calls>', "cron"),
+            ("<tool_call><answer><k>v</k></answer></tool_call>", "cron"),
+        ],
+    )
+    def test_element_and_bare_json_forms_need_a_registered_name(self, text, tools):
+        """These forms carry no call marker, so the name must be a declared
+        tool; with no tools declared they are never calls."""
+        _, calls = _parse_xml_tool_calls(
+            text, [self.CRON_TOOL] if tools else None
+        )
+        assert calls is None
 
     def test_wellformed_container_inside_envelope(self):
         """Container present but properly tagged and closed."""
