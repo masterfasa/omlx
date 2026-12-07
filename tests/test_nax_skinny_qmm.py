@@ -70,6 +70,19 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     assert not vq.skinny_eligible(17, 6144, 5120, 5, 64, bf16)
 
 
+def test_6bit_lm_head_verify_rows_take_stock_qmv_nax(monkeypatch):
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    bf16 = mx.bfloat16
+    for M in range(6, 17):
+        assert vq._verify_route(M, 2048, 248320, 6, 64, bf16) is None, M
+    # Outside 6..16 rows and below lm_head width the 6-bit routes stay.
+    assert vq._verify_route(17, 2048, 248320, 6, 64, bf16) == "skinny"
+    assert vq._verify_route(8, 2048, 4096, 6, 64, bf16) is not None
+    assert vq._verify_route(10, 6144, 5120, 6, 64, bf16) == "skinny"
+    monkeypatch.setattr(vq, "is_nax_available", lambda: False)
+    assert vq._verify_route(10, 2048, 248320, 6, 64, bf16) is not None
+
+
 @needs_nax
 def test_armed_quantized_linear_takes_the_skinny_route(monkeypatch):
     assert vq.apply_verify_qmm_patch()
