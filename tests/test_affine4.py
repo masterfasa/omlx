@@ -1077,3 +1077,38 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     for got, want in zip(cache.state, ref.state):
         for a, b in zip(got, want):
             assert mx.array_equal(a, b)
+
+
+def test_short_cache_attention_stays_lazy(monkeypatch, rows):
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 100, dim), mx.bfloat16),
+        random((1, 2, 100, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 32, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    cache.attention(queries, scale=dim**-0.5, mask=mask)
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert evaluations == []
+    monkeypatch.undo()
+    close(output, expected, atol=8e-3, rtol=8e-3)
+
+
+@pytest.mark.parametrize(
+    "dim,repeats,rows,mask,force_fused,cache_class",
+    [
+        (128, 8, 33, "causal", True, Affine8KVCache),
+        (64, 4, 33, None, True, Affine4KVCache),
+        (80, 4, 8, "causal", None, Affine8KVCache),
+    ],
+)
