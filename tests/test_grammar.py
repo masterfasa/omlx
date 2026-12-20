@@ -554,6 +554,133 @@ class TestInkling2StructuralTag:
         assert "max_whitespace_cnt" not in fmt
 
 
+class TestMuseGlimmerStructuralTag:
+    _VOCAB = [
+        "<|start|>",
+        "<|message|>",
+        "<|eom|>",
+        "<|eot|>",
+        "<|end_of_text|>",
+        "assistant",
+        " to",
+        "to",
+        "=self",
+        "=user",
+        "Ok",
+        '{"',
+        "name",
+        '":"',
+        "A",
+        '"}',
+    ]
+    _SCHEMA = {
+        "type": "json_schema",
+        "json_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    }
+    _JSON = ['{"', "name", '":"', "A", '"}']
+
+    def _compile(self, model_type="muse_glimmer", chat_template_kwargs=None):
+        stops = [
+            self._VOCAB.index("<|eot|>"),
+            self._VOCAB.index("<|end_of_text|>"),
+        ]
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(self._VOCAB, stop_token_ids=stops)
+        )
+        parser = _grammar_reasoning_parser(
+            SimpleNamespace(model_type=model_type), None
+        )
+        return _compile_with_structural_tag(
+            compiler, self._SCHEMA, parser, chat_template_kwargs
+        )
+
+    def _allowed(self, matcher, token):
+        bitmask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(bitmask)
+        return bool((bitmask[0, 0] >> self._VOCAB.index(token)) & 1)
+
+    def _accept(self, matcher, tokens):
+        for token in tokens:
+            assert matcher.accept_token(self._VOCAB.index(token)), token
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
+    @pytest.mark.parametrize("lead", [" to", "to"])
+    @pytest.mark.parametrize("stop", ["<|eot|>", "<|end_of_text|>"])
+    def test_reasoning_and_user_channels_terminate_on_stop(
+        self, model_type, lead, stop
+    ):
+        matcher = xgr.GrammarMatcher(
+            self._compile(model_type, {"reasoning_effort": "low"})
+        )
+
+        assert self._allowed(matcher, lead)
+        self._accept(
+            matcher,
+            [
+                lead,
+                "=self",
+                "<|message|>",
+                "Ok",
+                "<|eom|>",
+                "<|start|>",
+                "assistant",
+                " to",
+                "=user",
+                "<|message|>",
+                *self._JSON,
+                stop,
+            ],
+        )
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_thinking_block_forbids_channel_markers(self):
+        matcher = xgr.GrammarMatcher(self._compile())
+
+        self._accept(matcher, [" to", "=self", "<|message|>", "Ok"])
+        assert not self._allowed(matcher, "<|start|>")
+        assert not self._allowed(matcher, "<|message|>")
+        assert not self._allowed(matcher, "<|eot|>")
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "chat_template_kwargs,thinks",
+        [
+            ({"enable_thinking": False}, False),
+            ({"reasoning_effort": "off"}, False),
+            ({"reasoning_effort": "low", "enable_thinking": False}, True),
+            ({"reasoning_effort": "low"}, True),
+        ],
+    )
+    def test_thinking_follows_effort_setting(self, chat_template_kwargs, thinks):
+        compiled = self._compile(chat_template_kwargs=chat_template_kwargs)
+        matcher = xgr.GrammarMatcher(compiled)
+
+        self._accept(matcher, [" to"])
+        assert self._allowed(matcher, "=self") is thinks
+        assert self._allowed(matcher, "=user")
+        assert compiled._omlx_has_thinking_phase is thinks
+
+    @requires_xgrammar
+    def test_json_schema_keeps_whitespace_bound(self):
+        compiler = MagicMock()
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+
+        _compile_with_structural_tag(
+            compiler, fmt, "muse_glimmer", {"enable_thinking": False}
+        )
+
+        tag = compiler.compile_structural_tag.call_args[0][0]
+        answers = [block["content"] for block in tag["format"]["elements"]]
+        assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
+        assert "max_whitespace_cnt" not in fmt
+
+
 class TestCompileBareGrammar:
     """Tests for _compile_bare_grammar."""
 
@@ -976,6 +1103,12 @@ class TestToolCallAlternative:
                 "<|channel|>commentary to=",
                 "<|call|>",
                 "<|channel|>final<|message|>",
+            ),
+            (
+                "muse_glimmer",
+                "<atem:invoke ",
+                "</atem:invoke>",
+                " to=user<|message|>",
             ),
         ],
     )
@@ -1448,14 +1581,22 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<|content_thinking|>",
     b"<|content_text|>",
     b"<|end_message|>",
+    b"<|start|>",
+    b"<|message|>",
+    b"<|eom|>",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
 _MM_THINK_START, _MM_THINK_END = 265, 266
 _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
+_MUSE_START_TOK, _MUSE_MESSAGE_TOK, _MUSE_EOM_TOK = 271, 272, 273
 
 
 def _budget_processors(
-    compiled, think_end=_THINK_END, think_start=_THINK_START, trailing=None
+    compiled,
+    think_end=_THINK_END,
+    think_start=_THINK_START,
+    trailing=None,
+    budget=1,
 ):
     scheduler = MagicMock(spec=Scheduler)
     scheduler._xtc_special_tokens = set()
@@ -1477,7 +1618,9 @@ def _budget_processors(
     scheduler._thinking_budget_token_to_piece.side_effect = (
         lambda token: _BUDGET_VOCAB[token]
     )
-    params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
+    params = SamplingParams(
+        temperature=0, thinking_budget=budget, compiled_grammar=compiled
+    )
     request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
     request.needs_think_prefix = True
     request.think_end_token_id = think_end
@@ -1700,6 +1843,30 @@ class TestGrammarThinkingBudget:
             preferred=lambda token: (
                 ord("x") if token == _INK_END and next(first_end, False) else token
             ),
+        )
+
+    @pytest.mark.parametrize("budget", [0, 11])
+    def test_muse_glimmer_budget_close_opens_user_channel(self, compiler, budget):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "muse_glimmer",
+            {"reasoning_effort": "low"},
+        )
+        trailing = [_MUSE_START_TOK, *b"assistant to=user", _MUSE_MESSAGE_TOK]
+        thought_prefix = (
+            [*b" to=self", _MUSE_MESSAGE_TOK, ord("x")] if budget > 0 else []
+        )
+        expected = [*thought_prefix, _MUSE_EOM_TOK, *trailing, *b"abc", _BUDGET_STOP]
+        _sample_through(
+            _budget_processors(
+                compiled,
+                think_end=_MUSE_EOM_TOK,
+                trailing=trailing,
+                budget=budget,
+            ),
+            expected,
+            preferred=lambda token: ord("x") if token == _MUSE_EOM_TOK else token,
         )
 
     @pytest.mark.parametrize(

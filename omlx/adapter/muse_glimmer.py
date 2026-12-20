@@ -29,6 +29,7 @@ import logging
 import re
 from typing import Any
 
+from ..api.grammar import mark_grammar_thinking_phase
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
     OutputParserFinalizeResult,
@@ -50,6 +51,13 @@ _MUSE_MARKERS = (
     _MUSE_EOT,
     _MUSE_END_OF_TEXT,
 )
+
+MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
+
+_MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
+_MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
+_MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
+_MUSE_EFFORT_OFF = frozenset({"none", "off", "no_think"})
 
 _RECIPIENT_RE = re.compile(r"\bto=([^\s<]+)")
 
@@ -375,3 +383,54 @@ class MuseGlimmerOutputParserSession:
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
+
+
+def _muse_thinking_enabled(chat_template_kwargs: dict) -> bool:
+    effort = chat_template_kwargs.get("reasoning_effort")
+    if effort is None:
+        return chat_template_kwargs.get("enable_thinking") is not False
+    if isinstance(effort, str):
+        return effort.strip().lower() not in _MUSE_EFFORT_OFF
+    return effort != 0
+
+
+def compile_muse_glimmer_grammar(
+    compiler, fmt: dict, chat_template_kwargs: dict, *, max_whitespace_cnt: int
+):
+    """Compile an answer inside the Muse Glimmer and Muse Spark channel protocol."""
+    if fmt["type"] == "json_schema":
+        fmt = {**fmt, "max_whitespace_cnt": max_whitespace_cnt}
+    thinking = _muse_thinking_enabled(chat_template_kwargs)
+    turns = [
+        {"type": "tag", "begin": header, "content": fmt, "end": ""}
+        for header in _MUSE_DIRECT_HEADERS
+    ]
+    if thinking:
+        answer_after = {
+            "type": "tag",
+            "begin": _MUSE_ANSWER_AFTER_HEADER,
+            "content": fmt,
+            "end": "",
+        }
+        for header in _MUSE_THINKING_HEADERS:
+            thought = {
+                "type": "tag",
+                "begin": header,
+                "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
+                "end": _MUSE_EOM,
+            }
+            turns.append({"type": "sequence", "elements": [thought, answer_after]})
+        # ThinkingBudgetProcessor forces <|eom|> and the user header at token 0
+        # when thinking_budget is 0.
+        turns.append(
+            {
+                "type": "tag",
+                "begin": _MUSE_EOM + _MUSE_ANSWER_AFTER_HEADER,
+                "content": fmt,
+                "end": "",
+            }
+        )
+    compiled = compiler.compile_structural_tag(
+        {"type": "structural_tag", "format": {"type": "or", "elements": turns}}
+    )
+    return mark_grammar_thinking_phase(compiled, enabled=thinking)
