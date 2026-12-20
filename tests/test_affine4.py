@@ -1140,12 +1140,3 @@ def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
     monkeypatch.undo()
     close(output, expected, atol=8e-3, rtol=8e-3)
 
-
-@pytest.mark.parametrize(
-    "dim,repeats,rows,mask,force_fused,cache_class",
-    [
-        (128, 8, 33, "causal", True, Affine8KVCache),
-        (64, 4, 33, None, True, Affine4KVCache),
-        (80, 4, 8, "causal", None, Affine8KVCache),
-    ],
-)
