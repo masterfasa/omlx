@@ -35,6 +35,9 @@ namespace {
 using namespace mlx::core;
 
 constexpr int kGroupSize = 64;
+constexpr bool oq_a8_group_size_supported(int gs) {
+  return gs == 64 || gs == 128;
+}
 // Column tile of the PackedLinear layout; must match kPackedTileN in
 // oq_a8_nax.metal.
 constexpr int kPackedTileN = 128;
@@ -122,11 +125,16 @@ constexpr int kQ8TileN = 64;
 
 class OqA8QuantizePrimitive : public Primitive {
  public:
-  OqA8QuantizePrimitive(Stream stream, int act_mode)
-      : Primitive(stream), act_mode_(act_mode) {
+  OqA8QuantizePrimitive(Stream stream, int act_mode, int group_size)
+      : Primitive(stream), act_mode_(act_mode), group_size_(group_size) {
     if (act_mode_ != 0 && act_mode_ != 1) {
       std::ostringstream msg;
       msg << "Unsupported oQ A8 activation mode " << act_mode_ << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    if (!oq_a8_group_size_supported(group_size_)) {
+      std::ostringstream msg;
+      msg << "Unsupported oQ A8 group_size " << group_size_ << " (expected 64 or 128).";
       throw std::invalid_argument(msg.str());
     }
   }
@@ -159,7 +167,8 @@ class OqA8QuantizePrimitive : public Primitive {
         "oq_a8_quantize_",
         oq_type_name(x.dtype()),
         "_am",
-        act_mode_);
+        act_mode_,
+        group_size_ == 128 ? "_g128" : "");
 
     auto lib = d.get_library(kOqClassicMetallib, binary_dir());
     auto kernel = d.get_kernel(kname, lib);
@@ -183,7 +192,7 @@ class OqA8QuantizePrimitive : public Primitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto qa_shape = inputs[0].shape();
     auto ra_shape = qa_shape;
-    ra_shape.back() = qa_shape.back() / kGroupSize;
+    ra_shape.back() = qa_shape.back() / group_size_;
     Shape sa_shape = act_mode_ == 0
         ? Shape{static_cast<ShapeElem>(inputs[0].size() / qa_shape.back())}
         : ra_shape;
@@ -191,14 +200,15 @@ class OqA8QuantizePrimitive : public Primitive {
   }
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const OqA8QuantizePrimitive&>(other);
-    return act_mode_ == rhs.act_mode_;
+    return act_mode_ == rhs.act_mode_ && group_size_ == rhs.group_size_;
   }
   auto state() const {
-    return act_mode_;
+    return std::make_tuple(act_mode_, group_size_);
   }
 
  private:
   int act_mode_;
+  int group_size_;
 };
 
 // ---------------------------------------------------------------------------
@@ -212,12 +222,14 @@ class OqA8QmmTPrimitive : public Primitive {
       int bits,
       int act_mode,
       int variant,
-      bool packed)
+      bool packed,
+      int group_size)
       : Primitive(stream),
         bits_(bits),
         act_mode_(act_mode),
         variant_(variant),
-        packed_(packed) {
+        packed_(packed),
+        group_size_(group_size) {
     if (!oq_a8_bits_supported(bits_)) {
       std::ostringstream msg;
       msg << "Unsupported oQ A8 bits " << bits_ << " (expected 4, 5, 6 or 8).";
@@ -227,6 +239,14 @@ class OqA8QmmTPrimitive : public Primitive {
       std::ostringstream msg;
       msg << "Unsupported oQ A8 activation mode " << act_mode_ << ".";
       throw std::invalid_argument(msg.str());
+    }
+    if (!oq_a8_group_size_supported(group_size_)) {
+      std::ostringstream msg;
+      msg << "Unsupported oQ A8 group_size " << group_size_ << " (expected 64 or 128).";
+      throw std::invalid_argument(msg.str());
+    }
+    if (group_size_ == 128 && (bits_ != 4 || packed_)) {
+      throw std::invalid_argument("oQ A8 GS128 currently supports unpacked Q4 only.");
     }
     (void)oq_a8_nax_variant(variant_);
   }
@@ -267,7 +287,8 @@ class OqA8QmmTPrimitive : public Primitive {
       cfg = oq_a8_nax_variant(variant_);
       concatenate(kname, "oq_a8_qmm_t_nax_v8_q", bits_, "_am", act_mode_,
                   "_", oq_type_name(out.dtype()), "_wm_", cfg.wm, "_wn_",
-                  cfg.wn, packed_ ? "_packed" : "");
+                  cfg.wn, packed_ ? "_packed" : "",
+                  group_size_ == 128 ? "_g128" : "");
     }
 
     auto lib = d.get_library(kOqNaxMetallib, binary_dir());
@@ -302,10 +323,11 @@ class OqA8QmmTPrimitive : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const OqA8QmmTPrimitive&>(other);
     return bits_ == rhs.bits_ && act_mode_ == rhs.act_mode_ &&
-        variant_ == rhs.variant_ && packed_ == rhs.packed_;
+        variant_ == rhs.variant_ && packed_ == rhs.packed_ &&
+        group_size_ == rhs.group_size_;
   }
   auto state() const {
-    return std::make_tuple(bits_, act_mode_, variant_, packed_);
+    return std::make_tuple(bits_, act_mode_, variant_, packed_, group_size_);
   }
 
  private:
@@ -313,6 +335,7 @@ class OqA8QmmTPrimitive : public Primitive {
   int act_mode_;
   int variant_;
   bool packed_;
+  int group_size_;
 };
 
 // ---------------------------------------------------------------------------
@@ -396,7 +419,14 @@ bool oq_a8_kernels_available() {
 std::vector<array> oq_a8_quantize(
     const array& x,
     int act_mode,
+    int group_size,
     StreamOrDevice s) {
+  if (!oq_a8_group_size_supported(group_size)) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_quantize] unsupported group_size "
+        << group_size << " (expected 64 or 128).";
+    throw std::invalid_argument(msg.str());
+  }
   if (x.ndim() < 2) {
     throw std::invalid_argument(
         "[quant_matmul.oq_a8_quantize] expected rank >= 2.");
@@ -414,14 +444,14 @@ std::vector<array> oq_a8_quantize(
   }
 
   const int K = x.shape(-1);
-  if (K <= 0 || K % kGroupSize != 0) {
+  if (K <= 0 || K % group_size != 0) {
     std::ostringstream msg;
     msg << "[quant_matmul.oq_a8_quantize] K=" << K
-        << " must be a positive multiple of " << kGroupSize << ".";
+        << " must be a positive multiple of " << group_size << ".";
     throw std::invalid_argument(msg.str());
   }
   const int M = x.size() / K;
-  const int groups = K / kGroupSize;
+  const int groups = K / group_size;
 
   auto stream = to_stream(s);
 
@@ -433,7 +463,7 @@ std::vector<array> oq_a8_quantize(
   return array::make_arrays(
       {std::move(qa_shape), std::move(sa_shape), std::move(ra_shape)},
       {int8, float32, int16},
-      std::make_shared<OqA8QuantizePrimitive>(stream, act_mode),
+      std::make_shared<OqA8QuantizePrimitive>(stream, act_mode, group_size),
       {x});
 }
 
@@ -448,12 +478,23 @@ array oq_a8_qmm_t(
     int act_mode,
     int variant,
     bool packed,
+    int group_size,
     StreamOrDevice s) {
   if (!oq_a8_bits_supported(bits)) {
     std::ostringstream msg;
     msg << "[quant_matmul.oq_a8_qmm_t] bits " << bits
         << " unsupported (expected 4, 5, 6 or 8).";
     throw std::invalid_argument(msg.str());
+  }
+  if (!oq_a8_group_size_supported(group_size)) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.oq_a8_qmm_t] unsupported group_size " << group_size
+        << " (expected 64 or 128).";
+    throw std::invalid_argument(msg.str());
+  }
+  if (group_size == 128 && (bits != 4 || packed)) {
+    throw std::invalid_argument(
+        "[quant_matmul.oq_a8_qmm_t] GS128 currently supports unpacked Q4 only.");
   }
   if (bits == 8 && packed) {
     throw std::invalid_argument(
@@ -500,9 +541,9 @@ array oq_a8_qmm_t(
   const int K = qa.shape(-1);
   const int N = weight.shape(0);
   const int M = qa.size() / K;
-  const int groups = K / kGroupSize;
+  const int groups = K / group_size;
 
-  if (K <= 0 || N <= 0 || M <= 0 || K % kGroupSize != 0) {
+  if (K <= 0 || N <= 0 || M <= 0 || K % group_size != 0) {
     std::ostringstream msg;
     msg << "[quant_matmul.oq_a8_qmm_t] bad shape M=" << M
         << " N=" << N << " K=" << K << ".";
@@ -583,7 +624,7 @@ array oq_a8_qmm_t(
       std::move(out_shape),
       out_dtype,
       std::make_shared<OqA8QmmTPrimitive>(
-          stream, bits, act_mode, variant, packed),
+          stream, bits, act_mode, variant, packed, group_size),
       {qa, sa, ra, weight, scales, biases});
 }
 

@@ -2310,6 +2310,17 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )
+                if model_type == "muse_glimmer" and bool(
+                    getattr(self._model_settings, "skip_vision_encoder", False)
+                ):
+                    from ..patches.mlx_vlm_muse_glimmer_compat import (
+                        load_muse_glimmer_text_only,
+                    )
+
+                    return load_muse_glimmer_text_only(
+                        self._model_name,
+                        trust_remote_code=self._trust_remote_code,
+                    )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
                         self._model_name,

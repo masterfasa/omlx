@@ -998,7 +998,7 @@ def _tensor_capable(layer, dtype) -> bool:
             _TENSOR_PROBE_ROWS, width, outputs, bits, layer.group_size, dtype
         )
         and bits in nax_skinny_qmm.BITS
-        and int(layer.group_size) == _SUM_GROUP
+        and int(layer.group_size) in (64, 128)
         and layer.scales.dtype == dtype
         and layer.biases.dtype == dtype
         and outputs % 32 == 0
@@ -1008,7 +1008,14 @@ def _tensor_capable(layer, dtype) -> bool:
 def _tensor_linear(layer, x):
     width, outputs = _tensor_sides(layer)
     return nax_skinny_qmm.skinny_qmm(
-        x, layer.weight, layer.scales, layer.biases, width, outputs, bits=layer.bits
+        x,
+        layer.weight,
+        layer.scales,
+        layer.biases,
+        width,
+        outputs,
+        bits=layer.bits,
+        group_size=int(layer.group_size),
     )
 
 
@@ -1724,9 +1731,9 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
 
     if not (
         int(bits) in nax_skinny_qmm.BITS
-        and int(group_size) == 64
+        and int(group_size) in (64, 128)
         and dtype in (mx.bfloat16, mx.float16)
-        and int(K) % 64 == 0
+        and int(K) % int(group_size) == 0
         and int(N) % 32 == 0
         and int(N) >= 1024
         and is_nax_available()
@@ -1846,7 +1853,9 @@ def run_route(layer, x2, route: str, *, sums=None):
         )
     if route == "skinny":
         K, N = int(x2.shape[1]), int(layer.scales.shape[0])
-        return nax_skinny_qmm.skinny_qmm(*args, K, N, bits=layer.bits)
+        return nax_skinny_qmm.skinny_qmm(
+            *args, K, N, bits=layer.bits, group_size=int(layer.group_size)
+        )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)
     return vk_qmm(*args, bits=layer.bits, group_size=layer.group_size)

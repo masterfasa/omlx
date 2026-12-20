@@ -323,7 +323,13 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> tuple[mx.array, mx.array | None]:
         batch, q_len, _ = x.shape
 
-        qkv = self.qkv_proj(x)
+        from omlx.patches.qwen35_oq_a8 import oq_a8_linear
+
+        qkv = (
+            oq_a8_linear(self.qkv_proj, x)
+            if x.ndim >= 2 and x.shape[-2] >= 128
+            else self.qkv_proj(x)
+        )
         queries, keys, values = mx.split(
             qkv, [self.q_size, self.q_size + self.k_size], axis=-1
         )
@@ -357,4 +363,8 @@ class MistralSparseMQAAttention(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(
             batch, q_len, self.num_heads * self.v_head_dim
         )
-        return self.o_proj(output), topk_idx
+        return (
+            oq_a8_linear(self.o_proj, output)
+            if output.ndim >= 2 and output.shape[-2] >= 128
+            else self.o_proj(output)
+        ), topk_idx

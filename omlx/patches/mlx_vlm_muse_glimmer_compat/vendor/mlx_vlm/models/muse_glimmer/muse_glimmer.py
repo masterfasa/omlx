@@ -37,16 +37,26 @@ class Model(nn.Module):
         self.config = config
         self.model_type = config.model_type
         self.language_model = LanguageModel(config.text_config)
-        self.vision_tower = VisionModel(config.vision_config)
-        self.vision_adapter = VisionAdapter(config)
-        self.vision_projection = nn.Linear(
-            config.projector_hidden_size,
-            config.text_config.hidden_size,
-            bias=False,
-        )
-        self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
+        if config.vision_config is not None:
+            self.vision_tower = VisionModel(config.vision_config)
+            self.vision_adapter = VisionAdapter(config)
+            self.vision_projection = nn.Linear(
+                config.projector_hidden_size,
+                config.text_config.hidden_size,
+                bias=False,
+            )
+            self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
+        else:
+            self.vision_tower = None
+            self.vision_adapter = None
+            self.vision_projection = None
+            self.perception_emb_norm = None
 
     def _encode_image(self, pixel_values, image_grid_thw=None):
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "Vision encoder was skipped at load time (skip_vision_encoder=True)."
+            )
         if image_grid_thw is None:
             raise ValueError(
                 "image_grid_thw is required to encode Muse Glimmer images."
@@ -129,6 +139,13 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         sanitized = {}
+        vision_prefixes = (
+            "vision_tower.",
+            "vision_adapter.",
+            "vision_projection.",
+            "perception_emb_norm.",
+        )
+        drop_vision = self.vision_tower is None
         for key, value in weights.items():
             if "rotary_emb.inv_freq" in key:
                 continue
@@ -138,5 +155,7 @@ class Model(nn.Module):
                 key = key[len("model.") :]
             elif key.startswith("lm_head."):
                 key = "language_model." + key
+            if drop_vision and key.startswith(vision_prefixes):
+                continue
             sanitized[key] = value
         return sanitized

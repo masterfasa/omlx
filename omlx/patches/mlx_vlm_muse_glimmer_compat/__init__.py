@@ -85,4 +85,82 @@ def _register_prompt_format(prompt_utils: Any) -> None:
             model_config.setdefault(_MODEL_TYPE, placeholder)
 
 
-__all__ = ["apply_mlx_vlm_muse_glimmer_compat_patch", "is_applied"]
+def load_muse_glimmer_text_only(
+    path: str | Path,
+    *,
+    trust_remote_code: bool = False,
+) -> tuple[Any, Any]:
+    """Load Muse Glimmer without instantiating or loading its vision tower."""
+    import json
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_vlm.utils import load_processor
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.config import ModelConfig
+    from mlx_vlm.models.muse_glimmer.muse_glimmer import Model
+
+    model_path = Path(path)
+    raw_config = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    config = ModelConfig.from_dict(raw_config)
+    config.vision_config = None
+    model = Model(config)
+
+    vision_prefixes = (
+        "vision_tower.",
+        "model.vision_tower.",
+        "vision_adapter.",
+        "model.vision_adapter.",
+        "vision_projection.",
+        "model.vision_projection.",
+        "perception_emb_norm.",
+        "model.perception_emb_norm.",
+    )
+    shards = sorted(model_path.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No safetensors shards found in {model_path}")
+    weights: dict[str, mx.array] = {}
+    for shard in shards:
+        for key, value in mx.load(str(shard)).items():
+            if key.startswith(vision_prefixes):
+                continue
+            weights[key] = value
+    weights = model.sanitize(weights)
+
+    qcfg = raw_config.get("quantization")
+    if isinstance(qcfg, dict):
+        default_gs = int(qcfg.get("group_size", 64))
+        default_bits = int(qcfg.get("bits", 4))
+        default_mode = str(qcfg.get("mode", "affine"))
+
+        def _predicate(mod_path: str, module: Any) -> bool | dict[str, Any]:
+            if not isinstance(module, (nn.Linear, nn.Embedding)):
+                return False
+            layer_cfg = qcfg.get(mod_path)
+            if layer_cfg is False:
+                return False
+            if isinstance(layer_cfg, dict):
+                return layer_cfg
+            return f"{mod_path}.scales" in weights
+
+        nn.quantize(
+            model,
+            group_size=default_gs,
+            bits=default_bits,
+            mode=default_mode,
+            class_predicate=_predicate,
+        )
+
+    model.load_weights(list(weights.items()), strict=True)
+    mx.eval(model.parameters())
+    model.eval()
+    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
+    return model, processor
+
+
+__all__ = [
+    "apply_mlx_vlm_muse_glimmer_compat_patch",
+    "is_applied",
+    "load_muse_glimmer_text_only",
+]

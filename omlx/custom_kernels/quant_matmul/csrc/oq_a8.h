@@ -22,15 +22,9 @@ bool oq_a8_kernels_available();
 std::vector<mx::array> oq_a8_quantize(
     const mx::array& x,
     int act_mode = 0,
+    int group_size = 64,
     mx::StreamOrDevice s = {});
 
-// INT8 x INT8 -> INT32 GEMM against packed affine Q4-Q6/Q8 weights, with the
-// affine correction applied at every GS64 boundary. Output dtype follows
-// `scales`. Q4-Q6 read [K/64, N] metadata, or with `packed` Q4 weights and
-// metadata in the PackedLinear tile layout. Q8 reads scales/biases in the
-// checkpoint layout [N, K/64]. Q4-Q6 read Qa in Stage A v8's permuted K order;
-// Q8 reads it in checkpoint order. `variant` selects the Q4-Q6 tile; Q8 picks
-// its tile from the row count.
 mx::array oq_a8_qmm_t(
     const mx::array& qa,
     const mx::array& sa,
@@ -42,6 +36,7 @@ mx::array oq_a8_qmm_t(
     int act_mode = 0,
     int variant = 800,
     bool packed = false,
+    int group_size = 64,
     mx::StreamOrDevice s = {});
 
 // Test helper: unpack Q4-Q6/Q8 codes to INT8 [N, group_count * 64] (Q8 is

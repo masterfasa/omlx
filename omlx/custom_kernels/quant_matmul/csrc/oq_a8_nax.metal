@@ -73,7 +73,14 @@ inline int8_t oq_window_code(uint3 w) {
       ((lo >> sh) | (hi << (32 - sh))) & ((1u << BITS) - 1u));
 }
 
-template <typename T, int BITS, int ACT_MODE, int WM, int WN, bool PACKED>
+template <
+    typename T,
+    int BITS,
+    int ACT_MODE,
+    int WM,
+    int WN,
+    bool PACKED,
+    int GS = kGroupSize>
 [[kernel]] void oq_a8_qmm_t_nax_v8(
     const device int8_t* qa [[buffer(0)]],
     const device float* sa [[buffer(1)]],
@@ -90,9 +97,11 @@ template <typename T, int BITS, int ACT_MODE, int WM, int WN, bool PACKED>
   constexpr int TM = 2;
   constexpr int BM = TM * kFragM * WM;
   constexpr int BN = kFragN * WN;
-  constexpr int words = oq_group_words(BITS);
+  constexpr int sub_words = oq_group_words(BITS, 64);
+  constexpr int words = oq_group_words(BITS, GS);
+  constexpr int sub_groups = GS / 64;
 
-  const int groups = K / kGroupSize;
+  const int groups = K / GS;
   const int sg_m = int(simd_gid) % WM;
   const int sg_n = int(simd_gid) / WM;
   const int row_base = int(tid.y) * BM + sg_m * (TM * kFragM);
@@ -167,7 +176,7 @@ template <typename T, int BITS, int ACT_MODE, int WM, int WN, bool PACKED>
   const int w_row = PACKED ? words : groups * words;
   const int w_stride8 = 8 * w_row;
   const int w_stride16 = kFragM * w_row;
-  const int w_group = PACKED ? kPackedTileN * words : words;
+  const int w_group = PACKED ? kPackedTileN * words : sub_words;
   // Packed metadata offset of this lane's first column, group 0.
   const int s_lane = PACKED
       ? (n_run0 / kPackedTileN) * (groups / 4) * (kPackedTileN * 4) +
@@ -180,133 +189,96 @@ template <typename T, int BITS, int ACT_MODE, int WM, int WN, bool PACKED>
   const int cx = int(coord.x) >> 2;
 
   for (int g = 0; g < groups; ++g) {
-    // The lane's whole group in one read per operand row.
-    //
-    // Q4: codes 16c..16c+15 are words 2c and 2c+1 of the group -- a uint2 at
-    // index c, and the group base is 32-byte aligned so the vector load is
-    // aligned too.
-    //
-    // Q5: the same sixteen codes are the 80 bits at bit 80c, which three
-    // words always cover (bit 80c lies at word 5c/2 rounded down, offset 0 or
-    // 16). They are normalized here, once per group, so that bit 0 of `wq` is
-    // code 16c and every per-step offset below is a compile-time constant.
-    // Q6: the 96 bits at bit 96c are exactly words 3c..3c+2 (offset 0).
-    // The shift is spelled in two steps because a shift by the full width is
-    // undefined and `sh` is 0 for even c.
-    // Only one of these is live per instantiation. Both are declared at full
-    // size rather than collapsing the unused one: BITS is a template
-    // parameter, so the dead branch is eliminated and the dead array with it
-    // -- measured identical -- whereas a size-1 array would leave
-    // out-of-range subscripts in source the compiler is entitled to reason
-    // about before it drops them.
-    uint2 wg[4];
-    uint3 wq[4];
-    const int w5_bit = BITS == 4 ? 0 : 16 * BITS * cx;
-    const int w5_word = w5_bit >> 5;
-    const int w5_sh = w5_bit & 31;
     STEEL_PRAGMA_UNROLL
-    for (int q = 0; q < 4; ++q) {
-      const device uint32_t* wr = wbase + (q & 1) * w_stride8 +
-          (q >> 1) * w_stride16 + size_t(g) * w_group;
-      if (BITS == 4) {
-        wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
-      } else {
-        const uint32_t a0 = wr[w5_word];
-        const uint32_t a1 = wr[w5_word + 1];
-        const uint32_t a2 = wr[w5_word + 2];
-        wq[q].x = (a0 >> w5_sh) | ((a1 << (31 - w5_sh)) << 1);
-        wq[q].y = (a1 >> w5_sh) | ((a2 << (31 - w5_sh)) << 1);
-        wq[q].z = a2 >> w5_sh;
-      }
-    }
-
-    STEEL_PRAGMA_UNROLL
-    for (int t = 0; t < kStepsPerGroup; ++t) {
-      // Step t is codes 16c + 8*(t>>1) + 2j + (t&1) of the untouched group.
-      //
-      // Q4: that is the even nibbles of word (t>>1) of the lane's pair, or its
-      // odd ones -- one mask, or a shift and a mask, and the result read as
-      // char4 is the quad.
-      //
-      // Q5/Q6: the same four codes are BITS-wide fields 2*BITS bits apart in
-      // the normalized window, at compile-time offsets, so each is one
-      // extract and only those that straddle a word pay more.
+    for (int sub = 0; sub < sub_groups; ++sub) {
+      const int sub_g = g * sub_groups + sub;
+      // The lane's whole 64-code sub-group in one read per operand row.
+      uint2 wg[4];
+      uint3 wq[4];
+      const int w5_bit = BITS == 4 ? 0 : 16 * BITS * cx;
+      const int w5_word = w5_bit >> 5;
+      const int w5_sh = w5_bit & 31;
       STEEL_PRAGMA_UNROLL
       for (int q = 0; q < 4; ++q) {
-        const int base = (q >> 1) * kElemsPerFrag + (q & 1) * 4;
+        const device uint32_t* wr = wbase + (q & 1) * w_stride8 +
+            (q >> 1) * w_stride16 + size_t(sub_g) * w_group;
         if (BITS == 4) {
-          const uint32_t word = wg[q][t >> 1];
-          const char4 quad = as_type<char4>(
-              ((t & 1) ? (word >> 4) : word) & 0x0f0f0f0fu);
-          ct_b[base + 0] = quad.x;
-          ct_b[base + 1] = quad.y;
-          ct_b[base + 2] = quad.z;
-          ct_b[base + 3] = quad.w;
+          wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
         } else {
-          // Field j sits at bit BITS * (8*(t>>1) + (t&1) + 2j) of the window.
-          // The step is spelled out per t so that every offset reaches
-          // oq_window_code() as a template argument.
-          const uint3 wv = wq[q];
-          if (t == 0) {
-            ct_b[base + 0] = oq_window_code<BITS * 0, BITS>(wv);
-            ct_b[base + 1] = oq_window_code<BITS * 2, BITS>(wv);
-            ct_b[base + 2] = oq_window_code<BITS * 4, BITS>(wv);
-            ct_b[base + 3] = oq_window_code<BITS * 6, BITS>(wv);
-          } else if (t == 1) {
-            ct_b[base + 0] = oq_window_code<BITS * 1, BITS>(wv);
-            ct_b[base + 1] = oq_window_code<BITS * 3, BITS>(wv);
-            ct_b[base + 2] = oq_window_code<BITS * 5, BITS>(wv);
-            ct_b[base + 3] = oq_window_code<BITS * 7, BITS>(wv);
-          } else if (t == 2) {
-            ct_b[base + 0] = oq_window_code<BITS * 8, BITS>(wv);
-            ct_b[base + 1] = oq_window_code<BITS * 10, BITS>(wv);
-            ct_b[base + 2] = oq_window_code<BITS * 12, BITS>(wv);
-            ct_b[base + 3] = oq_window_code<BITS * 14, BITS>(wv);
-          } else {
-            ct_b[base + 0] = oq_window_code<BITS * 9, BITS>(wv);
-            ct_b[base + 1] = oq_window_code<BITS * 11, BITS>(wv);
-            ct_b[base + 2] = oq_window_code<BITS * 13, BITS>(wv);
-            ct_b[base + 3] = oq_window_code<BITS * 15, BITS>(wv);
-          }
+          const uint32_t a0 = wr[w5_word];
+          const uint32_t a1 = wr[w5_word + 1];
+          const uint32_t a2 = wr[w5_word + 2];
+          wq[q].x = (a0 >> w5_sh) | ((a1 << (31 - w5_sh)) << 1);
+          wq[q].y = (a1 >> w5_sh) | ((a2 << (31 - w5_sh)) << 1);
+          wq[q].z = a2 >> w5_sh;
         }
       }
 
       STEEL_PRAGMA_UNROLL
-      for (int hf = 0; hf < 2; ++hf) {
+      for (int t = 0; t < kStepsPerGroup; ++t) {
         STEEL_PRAGMA_UNROLL
-        for (int r = 0; r < 2; ++r) {
-          // Deliberately not hoisted into a uint4 per row: the group's 16
-          // activation bytes are contiguous under this schedule, but holding
-          // four of those across the K step loop costs 16 registers and
-          // measures slower than the twelve loads it removes. The weight side
-          // is hoisted because a uint2 costs half as much.
-          //
-          // Rows past M read row M-1 rather than selecting a zero. The
-          // accumulator element for such a row is never stored, so the value
-          // does not matter, and clamping keeps the load unconditional --
-          // worth 0.7 ms of the 11.4 here, because the select sat on four
-          // loads in every K step.
-          const int m = min(m0_base + hf * kFragM + r * 8, M - 1);
-          const char4 quad = as_type<char4>(
-              *reinterpret_cast<const device uint32_t*>(
-                  qa + size_t(m) * size_t(K) + size_t(g) * kGroupSize +
-                  size_t(cx) * 16 + size_t(t) * 4));
-          ct_a[r * 4 + 0] = quad.x;
-          ct_a[r * 4 + 1] = quad.y;
-          ct_a[r * 4 + 2] = quad.z;
-          ct_a[r * 4 + 3] = quad.w;
-        }
-        if (t == 0) {
-          if (hf == 0) {
-            op_set.run(ct_a, ct_b, acc0);
+        for (int q = 0; q < 4; ++q) {
+          const int base = (q >> 1) * kElemsPerFrag + (q & 1) * 4;
+          if (BITS == 4) {
+            const uint32_t word = wg[q][t >> 1];
+            const char4 quad = as_type<char4>(
+                ((t & 1) ? (word >> 4) : word) & 0x0f0f0f0fu);
+            ct_b[base + 0] = quad.x;
+            ct_b[base + 1] = quad.y;
+            ct_b[base + 2] = quad.z;
+            ct_b[base + 3] = quad.w;
           } else {
-            op_set.run(ct_a, ct_b, acc1);
+            const uint3 wv = wq[q];
+            if (t == 0) {
+              ct_b[base + 0] = oq_window_code<BITS * 0, BITS>(wv);
+              ct_b[base + 1] = oq_window_code<BITS * 2, BITS>(wv);
+              ct_b[base + 2] = oq_window_code<BITS * 4, BITS>(wv);
+              ct_b[base + 3] = oq_window_code<BITS * 6, BITS>(wv);
+            } else if (t == 1) {
+              ct_b[base + 0] = oq_window_code<BITS * 1, BITS>(wv);
+              ct_b[base + 1] = oq_window_code<BITS * 3, BITS>(wv);
+              ct_b[base + 2] = oq_window_code<BITS * 5, BITS>(wv);
+              ct_b[base + 3] = oq_window_code<BITS * 7, BITS>(wv);
+            } else if (t == 2) {
+              ct_b[base + 0] = oq_window_code<BITS * 8, BITS>(wv);
+              ct_b[base + 1] = oq_window_code<BITS * 10, BITS>(wv);
+              ct_b[base + 2] = oq_window_code<BITS * 12, BITS>(wv);
+              ct_b[base + 3] = oq_window_code<BITS * 14, BITS>(wv);
+            } else {
+              ct_b[base + 0] = oq_window_code<BITS * 9, BITS>(wv);
+              ct_b[base + 1] = oq_window_code<BITS * 11, BITS>(wv);
+              ct_b[base + 2] = oq_window_code<BITS * 13, BITS>(wv);
+              ct_b[base + 3] = oq_window_code<BITS * 15, BITS>(wv);
+            }
           }
-        } else {
-          if (hf == 0) {
-            op.run(ct_a, ct_b, acc0);
+        }
+
+        STEEL_PRAGMA_UNROLL
+        for (int hf = 0; hf < 2; ++hf) {
+          STEEL_PRAGMA_UNROLL
+          for (int r = 0; r < 2; ++r) {
+            const int m = min(m0_base + hf * kFragM + r * 8, M - 1);
+            const char4 quad = as_type<char4>(
+                *reinterpret_cast<const device uint32_t*>(
+                    qa + size_t(m) * size_t(K) + size_t(sub_g) * 64 +
+                    size_t(cx) * 16 + size_t(t) * 4));
+            ct_a[r * 4 + 0] = quad.x;
+            ct_a[r * 4 + 1] = quad.y;
+            ct_a[r * 4 + 2] = quad.z;
+            ct_a[r * 4 + 3] = quad.w;
+          }
+          if (sub == 0 && t == 0) {
+            if (hf == 0) {
+              op_set.run(ct_a, ct_b, acc0);
+            } else {
+              op_set.run(ct_a, ct_b, acc1);
+            }
           } else {
-            op.run(ct_a, ct_b, acc1);
+            if (hf == 0) {
+              op.run(ct_a, ct_b, acc0);
+            } else {
+              op.run(ct_a, ct_b, acc1);
+            }
           }
         }
       }
@@ -472,5 +444,33 @@ instantiate_oq_a8_qmm_t_nax_v8_bits(6);
 
 instantiate_oq_a8_qmm_t_nax_v8_packed_tiles(0);
 instantiate_oq_a8_qmm_t_nax_v8_packed_tiles(1);
+
+// GS128 affine Q4 kernels (reusing inner 64-code Stage-A v8 sub-groups).
+#define instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, wm, wn)     \
+  instantiate_kernel(                                                         \
+      "oq_a8_qmm_t_nax_v8_q" #bits "_am" #act_mode "_" #type "_wm_" #wm       \
+      "_wn_" #wn "_g128",                                                     \
+      oq_a8_qmm_t_nax_v8,                                                     \
+      type,                                                                   \
+      bits,                                                                   \
+      act_mode,                                                               \
+      wm,                                                                     \
+      wn,                                                                     \
+      false,                                                                  \
+      128)
+
+#define instantiate_oq_a8_qmm_t_nax_v8_g128_tiles(bits, act_mode, type)       \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 2, 2);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 4, 2);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 2, 4);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 4, 4);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 1, 4);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 8, 2);            \
+  instantiate_oq_a8_qmm_t_nax_v8_g128(bits, act_mode, type, 1, 2)
+
+instantiate_oq_a8_qmm_t_nax_v8_g128_tiles(4, 0, float16_t);
+instantiate_oq_a8_qmm_t_nax_v8_g128_tiles(4, 0, bfloat16_t);
+instantiate_oq_a8_qmm_t_nax_v8_g128_tiles(4, 1, float16_t);
+instantiate_oq_a8_qmm_t_nax_v8_g128_tiles(4, 1, bfloat16_t);
 
 #endif // __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)

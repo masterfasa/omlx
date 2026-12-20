@@ -346,25 +346,27 @@ class LanguageModel(nn.Module):
             return head(h)
         return self.model.embed_tokens.as_linear(h)
 
-    def _get_draft_lm_head(self):
-        """Build a cached draft-only affine4 g64 shadow of an affine8 lm_head.
+    def _get_draft_lm_head(self, bits: int = 4):
+        """Build a cached draft-only affine shadow (Q4/Q3 g64) of an affine8 lm_head.
 
         Target verification stays on lossless self.lm_head; MTP drafting reads
-        453 MB instead of 856 MB per step (92.9% of draft bytes).
+        453 MB (Q4) or 352 MB (Q3) instead of 856 MB per step.
         """
-        cached = self.__dict__.get("_draft_lm_head_q4")
+        attr = f"_draft_lm_head_q{bits}"
+        cached = self.__dict__.get(attr)
         if cached is not None:
             return cached
         head = self.lm_head
         if (
-            head is None
+            bits not in (3, 4)
+            or head is None
             or type(head) is not nn.QuantizedLinear
             or head.mode != "affine"
             or head.bits != 8
             or head.group_size != 64
             or "bias" in head
         ):
-            object.__setattr__(self, "_draft_lm_head_q4", False)
+            object.__setattr__(self, attr, False)
             return False
         chunk = 32768
         n_rows = head.weight.shape[0]
@@ -379,33 +381,33 @@ class LanguageModel(nn.Module):
                 bits=8,
                 mode="affine",
             )
-            w4, s4, b4 = mx.quantize(dense, group_size=64, bits=4, mode="affine")
-            mx.eval(w4, s4, b4)
-            ws.append(w4)
-            ss.append(s4)
-            bs.append(b4)
+            wq, sq, bq = mx.quantize(dense, group_size=64, bits=bits, mode="affine")
+            mx.eval(wq, sq, bq)
+            ws.append(wq)
+            ss.append(sq)
+            bs.append(bq)
         packed = (
             mx.concatenate(ws, axis=0),
             mx.concatenate(ss, axis=0),
             mx.concatenate(bs, axis=0),
         )
         mx.eval(*packed)
-        object.__setattr__(self, "_draft_lm_head_q4", packed)
+        object.__setattr__(self, attr, packed)
         return packed
 
-    def _project_draft_logits(self, h: mx.array) -> mx.array:
-        packed = self._get_draft_lm_head()
+    def _project_draft_logits(self, h: mx.array, bits: int = 4) -> mx.array:
+        packed = self._get_draft_lm_head(bits=bits)
         if packed is False:
             return self._project_logits(h)
-        w4, s4, b4 = packed
+        wq, sq, bq = packed
         logits = mx.quantized_matmul(
             h.astype(mx.bfloat16),
-            w4,
-            scales=s4,
-            biases=b4,
+            wq,
+            scales=sq,
+            biases=bq,
             transpose=True,
             group_size=64,
-            bits=4,
+            bits=bits,
             mode="affine",
         )
         return logits.astype(mx.float32) if self.unemb_logits_in_fp32 else logits

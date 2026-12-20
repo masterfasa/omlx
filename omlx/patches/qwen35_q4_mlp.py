@@ -164,9 +164,9 @@ def _is_supported_affine_linear_shape(
         return False
     if not _qmm_supports_group_size(int(group_size)):
         return False
-    if is_nax_available() and (group_size == 128 or not _native_qmm_has_nax()):
-        # Stock MLX uses NAX on M5. The custom tile has a NAX kernel only for
-        # gs64, and only when the extension was built with an SDK that has it.
+    if is_nax_available() and not _native_qmm_has_nax():
+        # Stock MLX uses NAX on M5. Use the custom tile when the extension was
+        # built with NAX support (affine_qmm_nax instantiates gs64 & gs128).
         return False
     bits = getattr(linear, "bits", None)
     if bits not in _SUPPORTED_QMM_BITS or getattr(linear, "mode", None) != "affine":
@@ -839,11 +839,7 @@ def _make_patched_muse_attention(
             batch, length, self.n_kv_heads, self.head_dim
         )
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
-        queries = queries.transpose(0, 2, 1, 3)
+        queries = self.qk_norm(queries).transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 

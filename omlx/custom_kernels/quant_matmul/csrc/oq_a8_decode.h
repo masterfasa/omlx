@@ -26,9 +26,9 @@ namespace oq_a8 {
 
 constant constexpr int kGroupSize = 64;
 
-// uint32 words backing one affine group of 64 codes: 8 for Q4, 10 for Q5.
-constexpr int oq_group_words(int bits) {
-  return (kGroupSize * bits) / 32;
+// uint32 words backing one affine group of group_size codes (GS=64: 8 for Q4, 10 for Q5).
+constexpr int oq_group_words(int bits, int group_size = kGroupSize) {
+  return (group_size * bits) / 32;
 }
 
 // Code mask for a BITS-wide field: 0xf for Q4, 0x1f for Q5.
@@ -137,12 +137,12 @@ inline void oq_decode4(
 // MLX's dequantize. It is deliberately NOT used by the GEMM: materializing 64
 // codes per lane would spill, and writing them to device memory would throw
 // away oQ's memory advantage.
-template <int BITS>
+template <int BITS, int GS = kGroupSize>
 inline void oq_decode_group(
     const device uint32_t* group_words,
-    thread int8_t (&out)[kGroupSize]) {
+    thread int8_t (&out)[GS]) {
 #pragma clang loop unroll(full)
-  for (int c = 0; c < kGroupSize; c += 4) {
+  for (int c = 0; c < GS; c += 4) {
     int8_t quad[4];
     oq_decode4<BITS>(group_words, c, quad);
     out[c + 0] = quad[0];

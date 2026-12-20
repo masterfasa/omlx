@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # kernel tests; oQ4e checkpoints place Q6 on individual attention projections.
 _SUPPORTED_BITS = frozenset((4, 5, 6, 8))
 _GROUP_SIZE = 64
+_SUPPORTED_GROUP_SIZES = frozenset((64, 128))
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
@@ -177,7 +178,9 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
         return None
     bits = getattr(linear, "bits", None)
     group_size = getattr(linear, "group_size", None)
-    if bits not in _SUPPORTED_BITS or group_size != _GROUP_SIZE:
+    if bits not in _SUPPORTED_BITS or group_size not in _SUPPORTED_GROUP_SIZES:
+        return None
+    if int(group_size) == 128 and int(bits) != 4:
         return None
     if "bias" in linear:
         return None
@@ -198,22 +201,27 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
 
     # The packed layout is the one MLX already stores and oMLX already
     # validates; no checkpoint conversion is required.
-    input_dim = scales.shape[1] * _GROUP_SIZE
+    input_dim = scales.shape[1] * int(group_size)
     if weight.shape[1] * 32 != input_dim * int(bits):
         return None
-    return _plan_for(int(bits), weight.shape[0])
+    return _plan_for(int(bits), weight.shape[0], group_size=int(group_size))
 
 
-def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
+def _plan_for(
+    bits: int, n: int, *, group_size: int = _GROUP_SIZE, packed: bool = False
+) -> OqA8Plan | None:
     plan = OqA8Plan(
         bits=bits,
-        group_size=_GROUP_SIZE,
+        group_size=group_size,
         act_mode=_act_mode_for_bits(bits),
         variant=_variant_for_bits(bits),
         packed=packed,
     )
 
     from omlx.custom_kernels.quant_matmul import fast
+
+    if not fast.oq_a8_supports_group_size(group_size):
+        return None
 
     # N must tile exactly; the kernel refuses partial column tiles so the
     # weight decoder can stay bounds-check free.
@@ -293,10 +301,14 @@ class StageA:
     ra: mx.array
     act_mode: int
     layout: int = _LAYOUT_V8
+    group_size: int = _GROUP_SIZE
 
 
 def stage_a(
-    x: mx.array, act_mode: int = _ACT_MODE_ROW, layout: int = _LAYOUT_V8
+    x: mx.array,
+    act_mode: int = _ACT_MODE_ROW,
+    layout: int = _LAYOUT_V8,
+    group_size: int = _GROUP_SIZE,
 ) -> StageA:
     """Quantize one activation into the layout the kernel reads.
 
@@ -309,10 +321,12 @@ def stage_a(
     from omlx.custom_kernels.quant_matmul import fast
 
     if layout == _LAYOUT_NATURAL:
-        qa, sa, ra = fast.oq_a8_stage_a_natural(x, act_mode)
+        qa, sa, ra = fast.oq_a8_stage_a_natural(x, act_mode, group_size=group_size)
     else:
-        qa, sa, ra = fast.oq_a8_stage_a_v8(x, act_mode)
-    return StageA(qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout)
+        qa, sa, ra = fast.oq_a8_stage_a_v8(x, act_mode, group_size=group_size)
+    return StageA(
+        qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout, group_size=group_size
+    )
 
 
 def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
@@ -328,6 +342,11 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
             f"Stage-A layout {stage.layout} does not match the projection's "
             f"plan ({plan.layout}); quantize once per kernel layout."
         )
+    if stage.group_size != plan.group_size:
+        raise ValueError(
+            f"Stage-A group_size {stage.group_size} does not match the "
+            f"projection's plan ({plan.group_size}); quantize once per group size."
+        )
     from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
@@ -342,6 +361,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
         plan.act_mode,
         plan.variant,
         packed=plan.packed,
+        group_size=plan.group_size,
     )
 
 
@@ -349,9 +369,11 @@ def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
     """Single projection with no shared activation; falls back transparently."""
     config = _config_for(linear)
     plan = classify_linear(linear) if config is not None else None
-    if plan is None or not _shape_eligible(x, config):
+    if plan is None or not _shape_eligible(x, config, plan.group_size):
         return linear(x)
-    return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
+    return apply_plan(
+        linear, stage_a(x, plan.act_mode, plan.layout, plan.group_size), plan
+    )
 
 
 # Below this many rows the Stage-A quantization pass costs more than the
@@ -362,14 +384,16 @@ def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
 # stay on the existing path even where a caller does not flag them.
 
 
-def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
+def _shape_eligible(
+    x: mx.array, config: OqA8Config, group_size: int = _GROUP_SIZE
+) -> bool:
     # Decode is out of scope for version 1; the kernel is built for
     # prefill and the tiles start at 32 rows.
     if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
         return False
     if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
         return False
-    return x.shape[-1] % _GROUP_SIZE == 0
+    return x.shape[-1] % group_size == 0
 
 
 def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
@@ -389,17 +413,27 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
     down_plan = classify_linear(down)
     if gate_plan is None or up_plan is None or down_plan is None:
         return None
-    if (gate_plan.act_mode, gate_plan.layout) != (up_plan.act_mode, up_plan.layout):
+    if (gate_plan.act_mode, gate_plan.layout, gate_plan.group_size) != (
+        up_plan.act_mode,
+        up_plan.layout,
+        up_plan.group_size,
+    ):
+        return None
+    if not _shape_eligible(x, config, gate_plan.group_size):
         return None
 
-    shared = stage_a(x, gate_plan.act_mode, gate_plan.layout)
+    shared = stage_a(x, gate_plan.act_mode, gate_plan.layout, gate_plan.group_size)
     g = apply_plan(gate, shared, gate_plan)
     u = apply_plan(up, shared, up_plan)
     h = activation(g, u)
 
-    if not _shape_eligible(h, config):
+    if not _shape_eligible(h, config, down_plan.group_size):
         return down(h)
-    return apply_plan(down, stage_a(h, down_plan.act_mode, down_plan.layout), down_plan)
+    return apply_plan(
+        down,
+        stage_a(h, down_plan.act_mode, down_plan.layout, down_plan.group_size),
+        down_plan,
+    )
 
 
 def oq_a8_gdn_projections(
@@ -427,13 +461,16 @@ def oq_a8_gdn_projections(
             return None
         plans[name] = plan
 
-    policies = {(plan.act_mode, plan.layout) for plan in plans.values()}
+    policies = {(plan.act_mode, plan.layout, plan.group_size) for plan in plans.values()}
     if len(policies) != 1:
         # A split policy would need one Stage A per policy, which costs more
         # than the mixed dispatch saves on the shapes measured here.
         return None
 
-    shared = stage_a(x, *policies.pop())
+    policy = policies.pop()
+    if not _shape_eligible(x, config, policy[2]):
+        return None
+    shared = stage_a(x, *policy)
     return {
         name: apply_plan(getattr(gdn, name), shared, plan)
         for name, plan in plans.items()
@@ -572,13 +609,15 @@ def oq_a8_muse_projections(
             return None
         plans[name] = plan
 
-    stages: dict[tuple[int, int], StageA] = {}
+    stages: dict[tuple[int, int, int], StageA] = {}
     outputs: dict[str, mx.array] = {}
     for name, plan in plans.items():
-        key = (plan.act_mode, plan.layout)
+        if not _shape_eligible(x, config, plan.group_size):
+            return None
+        key = (plan.act_mode, plan.layout, plan.group_size)
         stage = stages.get(key)
         if stage is None:
-            stage = stage_a(x, plan.act_mode, plan.layout)
+            stage = stage_a(x, plan.act_mode, plan.layout, plan.group_size)
             stages[key] = stage
         outputs[name] = apply_plan(getattr(module, name), stage, plan)
     return outputs
@@ -594,10 +633,8 @@ def _make_patched_muse_attention(orig_call):
             or x.shape[-2] < config.min_tokens
         ):
             return orig_call(self, x, mask=mask, cache=cache)
-        if (self.n_heads * self.head_dim) % _GROUP_SIZE != 0:
-            return orig_call(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
-        if o_plan is None:
+        if o_plan is None or (self.n_heads * self.head_dim) % o_plan.group_size != 0:
             return orig_call(self, x, mask=mask, cache=cache)
         projections = oq_a8_muse_projections(
             self, x, ("q_proj", "k_proj", "v_proj", "gate_proj")
@@ -620,11 +657,7 @@ def _make_patched_muse_attention(orig_call):
             batch, length, self.n_kv_heads, self.head_dim
         )
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
-        queries = queries.transpose(0, 2, 1, 3)
+        queries = self.qk_norm(queries).transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
@@ -648,7 +681,7 @@ def _make_patched_muse_attention(orig_call):
         output = output * mx.sigmoid(projections["gate_proj"])
         return apply_plan(
             self.o_proj,
-            stage_a(output, o_plan.act_mode, o_plan.layout),
+            stage_a(output, o_plan.act_mode, o_plan.layout, o_plan.group_size),
             o_plan,
         )
 
@@ -705,6 +738,54 @@ def _patch_mlp_class(module_name: str, class_name: str) -> bool:
     return True
 
 
+def _preload_prepared_weights(model: Any, *, chunk_size: int = 32) -> int:
+    """Materialize transposed Q4/Q5/Q6 metadata at load time in bounded batches.
+
+    Avoids hundreds of sequential mx.eval barriers on the first long prefill
+    while preserving lazy fallback in _prepared_weights() for direct callers.
+    """
+    if model is None or not hasattr(model, "modules"):
+        return 0
+    pending: list[tuple[Any, tuple[mx.array, mx.array, mx.array]]] = []
+    count = 0
+    for mod in model.modules():
+        if _config_for(mod) is None:
+            continue
+        if isinstance(mod, PackedLinear):
+            if getattr(mod, _PREPARED_ATTR, None) is not None:
+                continue
+            prep = (
+                mod.packed_weight.view(mx.uint32).reshape(mod.output_dims, -1),
+                mod.packed_scales,
+                mod.packed_biases,
+            )
+        elif isinstance(mod, nn.QuantizedLinear) and getattr(mod, "bits", None) != 8:
+            if getattr(mod, _PREPARED_ATTR, None) is not None:
+                continue
+            if classify_linear(mod) is None:
+                continue
+            prep = (
+                mod.weight,
+                mx.contiguous(mod.scales.T),
+                mx.contiguous(mod.biases.T),
+            )
+        else:
+            continue
+        pending.append((mod, prep))
+        if len(pending) >= chunk_size:
+            mx.eval(*(arr for _, t in pending for arr in t))
+            for m, t in pending:
+                object.__setattr__(m, _PREPARED_ATTR, t)
+            count += len(pending)
+            pending.clear()
+    if pending:
+        mx.eval(*(arr for _, t in pending for arr in t))
+        for m, t in pending:
+            object.__setattr__(m, _PREPARED_ATTR, t)
+        count += len(pending)
+    return count
+
+
 def apply_qwen35_oq_a8_patch(
     model: Any = None,
     min_tokens: int | None = None,
@@ -729,6 +810,10 @@ def apply_qwen35_oq_a8_patch(
     if model is not None:
         # The routed-expert Gate+Up follows the same per-model opt-in.
         tag_routed_a8_modules(model, floor)
+        try:
+            _preload_prepared_weights(model)
+        except Exception:
+            logger.debug("oq_a8: load-time metadata prep failed; keeping lazy", exc_info=True)
 
     if not _MLP_PATCHED:
         patched = False

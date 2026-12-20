@@ -1204,6 +1204,12 @@ def estimate_model_size(model_path: Path) -> int:
 _VISION_WEIGHT_PREFIXES = (
     "vision_tower.",
     "model.vision_tower.",
+    "vision_adapter.",
+    "model.vision_adapter.",
+    "vision_projection.",
+    "model.vision_projection.",
+    "perception_emb_norm.",
+    "model.perception_emb_norm.",
     "visual.",
     "model.visual.",
     "vision_model.",

@@ -28,7 +28,7 @@ constant constexpr int kQuantSimdgroups = 8;
 //
 // Both modes emit the same Qa/Ra so the GEMM shares its integer path; only
 // the shape of Sa and the point at which it is applied differ.
-template <typename T, int ACT_MODE>
+template <typename T, int ACT_MODE, int GS = kGroupSize>
 [[kernel]] void oq_a8_quantize(
     const device T* x [[buffer(0)]],
     device int8_t* qa [[buffer(1)]],
@@ -38,8 +38,9 @@ template <typename T, int ACT_MODE>
     uint tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int ELEMS = GS / 32;
   const int row = int(tgid);
-  const int groups = K / kGroupSize;
+  const int groups = K / GS;
 
   const device T* xr = x + size_t(row) * size_t(K);
   device int8_t* qr = qa + size_t(row) * size_t(K);
@@ -53,9 +54,11 @@ template <typename T, int ACT_MODE>
     // the threadgroup folds the per-simdgroup results.
     float amax = 0.0f;
     for (int g = int(simd_gid); g < groups; g += kQuantSimdgroups) {
-      const int base = g * kGroupSize + int(simd_lid);
-      amax = max(amax, abs(float(xr[base])));
-      amax = max(amax, abs(float(xr[base + 32])));
+      const int base = g * GS + int(simd_lid);
+#pragma clang loop unroll(full)
+      for (int i = 0; i < ELEMS; ++i) {
+        amax = max(amax, abs(float(xr[base + i * 32])));
+      }
     }
     amax = simd_max(amax);
     if (simd_lid == 0) {
@@ -80,15 +83,22 @@ template <typename T, int ACT_MODE>
   // the rounded codes, not from x, or the affine bias correction stops being
   // exact.
   for (int g = int(simd_gid); g < groups; g += kQuantSimdgroups) {
-    const int base = g * kGroupSize + int(simd_lid);
-    const float x0 = float(xr[base]);
-    const float x1 = float(xr[base + 32]);
+    const int base = g * GS + int(simd_lid);
+    float xv[ELEMS];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ELEMS; ++i) {
+      xv[i] = float(xr[base + i * 32]);
+    }
 
     float inv_scale;
     if (ACT_MODE == 0) {
       inv_scale = row_inv_scale;
     } else {
-      float amax = max(abs(x0), abs(x1));
+      float amax = 0.0f;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < ELEMS; ++i) {
+        amax = max(amax, abs(xv[i]));
+      }
       amax = simd_max(amax);
       inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
       if (simd_lid == 0) {
@@ -99,14 +109,16 @@ template <typename T, int ACT_MODE>
 
     // rint() is roundTiesToEven, which numpy's rint reproduces exactly, so
     // the correctness tests can compare codes rather than tolerances.
-    const int q0 = int(clamp(rint(x0 * inv_scale), -127.0f, 127.0f));
-    const int q1 = int(clamp(rint(x1 * inv_scale), -127.0f, 127.0f));
+    int lsum = 0;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ELEMS; ++i) {
+      const int q = int(clamp(rint(xv[i] * inv_scale), -127.0f, 127.0f));
+      qr[base + i * 32] = int8_t(q);
+      lsum += q;
+    }
 
-    qr[base] = int8_t(q0);
-    qr[base + 32] = int8_t(q1);
-
-    // |Ra| <= 64 * 127 = 8128, so INT16 is sufficient.
-    const int group_sum = simd_sum(q0 + q1);
+    // |Ra| <= 128 * 127 = 16256, so INT16 is sufficient for GS64 and GS128.
+    const int group_sum = simd_sum(lsum);
     if (simd_lid == 0) {
       rr[g] = short(group_sum);
     }
@@ -118,12 +130,25 @@ template <typename T, int ACT_MODE>
       "oq_a8_quantize_" #type "_am" #act_mode,                                \
       oq_a8_quantize,                                                         \
       type,                                                                   \
-      act_mode)
+      act_mode,                                                               \
+      64)
+
+#define instantiate_oq_a8_quantize_g128(type, act_mode)                       \
+  instantiate_kernel(                                                         \
+      "oq_a8_quantize_" #type "_am" #act_mode "_g128",                        \
+      oq_a8_quantize,                                                         \
+      type,                                                                   \
+      act_mode,                                                               \
+      128)
 
 instantiate_oq_a8_quantize(float16_t, 0);
 instantiate_oq_a8_quantize(float16_t, 1);
 instantiate_oq_a8_quantize(bfloat16_t, 0);
 instantiate_oq_a8_quantize(bfloat16_t, 1);
+instantiate_oq_a8_quantize_g128(float16_t, 0);
+instantiate_oq_a8_quantize_g128(float16_t, 1);
+instantiate_oq_a8_quantize_g128(bfloat16_t, 0);
+instantiate_oq_a8_quantize_g128(bfloat16_t, 1);
 
 // Weight-decode reference kernel.
 //

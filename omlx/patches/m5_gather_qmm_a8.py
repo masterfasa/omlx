@@ -215,7 +215,7 @@ METAL_FUNC void omlx_a8_gather_nax(
   // pair_row): a simdgroup's two 16-column fragments are gate and up of the
   // same 16 output columns, so every lane holds both projections of its
   // elements and the SwiGLU runs on the accumulators, writing [M, N / 2].
-  constexpr bool kPair = EPI != 0;
+  constexpr bool kPair = EPI != 0 && EPI != 4;
   constexpr bool kSplit = kPair && SPLIT != 0;
   const int half_n = N / 2;
   // Weight rows per expert in each tensor.
@@ -735,7 +735,13 @@ METAL_FUNC void omlx_a8_gather_nax(
               col_base + (e >> 3) * kA8FragM + int(coord.x) + (ee & 3);
           const int m = row_start + ms;
           const float sc = (ACT ? 1.0f : sa[mt_row[i][r]]) * kWScale;
-          out[size_t(m) * size_t(N) + size_t(n)] = static_cast<T>(sc * Cf[i][e]);
+          float v = sc * Cf[i][e];
+          if (EPI == 4 && limit != 0.0f) {
+            const T clamped = static_cast<T>(limit * metal::precise::tanh(v / limit));
+            const float rr = float(clamped) > 0.0f ? float(clamped) : 0.0f;
+            v = rr * rr;
+          }
+          out[size_t(m) * size_t(N) + size_t(n)] = static_cast<T>(v);
         }
       }
     }
@@ -925,6 +931,8 @@ def _launch(
     elif swiglu:
         plain = up is None and limit is None and route_weights is None
         epi = 1 if plain else 2
+    elif limit is not None:
+        epi = 4
     wu, su, bu = up if up is not None else (w, scales, biases)
     if fmt != _FMT_AFFINE:
         # Unread; the kernel signature still binds a bias of the scale type.
@@ -1032,6 +1040,7 @@ def sorted_gather_qmm_a8(
     swiglu_alpha=None,
     swiglu_beta=0.0,
     expert_scales=None,
+    clamp_relu2_scale=None,
 ):
     """``activation(x[row_map]) @ w[indices].T`` with an INT8 activation.
 
@@ -1072,11 +1081,12 @@ def sorted_gather_qmm_a8(
     act = _ACT_G64 if group_scales else _ACT_ROW
     groups = int(x.shape[2]) // _GROUP
     oai = swiglu_alpha is not None
+    limit = clamp_relu2_scale if (not swiglu and clamp_relu2_scale is not None) else swiglu_limit
     extended = (
         bits != 4
         or act != _ACT_ROW
         or up is not None
-        or swiglu_limit is not None
+        or limit is not None
         or route_weights is not None
         or oai
     )
@@ -1089,7 +1099,7 @@ def sorted_gather_qmm_a8(
             bits,
             bool(swiglu),
             up is not None,
-            swiglu_limit is not None,
+            limit is not None,
             route_weights is not None,
             act,
             oai,
@@ -1110,7 +1120,7 @@ def sorted_gather_qmm_a8(
         init_value=init_value,
         bits=bits,
         up=up,
-        limit=swiglu_limit,
+        limit=limit,
         route_weights=route_weights,
         act=act,
         oai=(float(swiglu_alpha), float(swiglu_beta)) if oai else None,
@@ -1195,6 +1205,7 @@ def sorted_gather_qmm_a8_mx(
     swiglu_alpha=None,
     swiglu_beta=0.0,
     expert_scales=None,
+    clamp_relu2_scale=None,
 ):
     """:func:`sorted_gather_qmm_a8` for MXFP4 codes (``fmt=_FMT_MXFP4``) or
     the INT8 codes of :func:`mxfp8_to_int8` (``fmt=_FMT_INT8``), with E8M0
@@ -1204,6 +1215,7 @@ def sorted_gather_qmm_a8_mx(
         return None
     if not swiglu and (route_weights is not None or swiglu_limit is not None):
         return None
+    limit = clamp_relu2_scale if (not swiglu and clamp_relu2_scale is not None) else swiglu_limit
     if not _supports_epilogue(
         w, indices, swiglu, route_weights, swiglu_alpha, expert_scales
     ):
@@ -1218,7 +1230,7 @@ def sorted_gather_qmm_a8_mx(
         fmt,
         bool(swiglu),
         up is not None,
-        swiglu_limit is not None,
+        limit is not None,
         route_weights is not None,
         act,
         bm,
@@ -1237,7 +1249,7 @@ def sorted_gather_qmm_a8_mx(
         swiglu=swiglu,
         init_value=init_value,
         up=None if up is None else (up[0], up[1], None),
-        limit=swiglu_limit,
+        limit=limit,
         route_weights=route_weights,
         act=act,
         fmt=fmt,
@@ -1479,6 +1491,10 @@ def _self_test_extended(key: tuple):
 
         if not swiglu:
             ref = gather(w_ref)
+            if clamp:
+                clamped = (limit * mx.tanh(ref / limit)).astype(dtype).astype(mx.float32)
+                rr = mx.maximum(clamped, 0.0)
+                ref = rr * rr
         else:
             if split:
                 gate, upv = gather(w_ref), gather(up_ref)

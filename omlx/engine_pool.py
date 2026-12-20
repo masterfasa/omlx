@@ -676,7 +676,7 @@ class EnginePool:
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
         if (
-            entry.config_model_type == "mistral_large5"
+            entry.config_model_type in ("mistral_large5", "muse_glimmer")
             and entry.text_only_size
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):

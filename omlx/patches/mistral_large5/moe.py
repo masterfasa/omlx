@@ -15,16 +15,8 @@ from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
-from ..qwen35_verify_qmm import is_row_exact_armed
 from .config import TextConfig
-from .kernels import (
-    clamped_relu2_fast,
-    expert_pairs,
-    mxfp4_paired_down,
-    mxfp4_relu2,
-    wide_read_rms_norm,
-    wide_write,
-)
+from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
@@ -56,6 +48,19 @@ def _combine_experts(expert_outs: mx.array, scores: mx.array) -> mx.array:
     return mx.sum(expert_outs * scores[..., None].astype(expert_outs.dtype), axis=-2)
 
 
+from omlx.patches.m5_gather_qmm_a8 import (
+    _FMT_MXFP4,
+    sorted_gather_qmm_a8,
+    sorted_gather_qmm_a8_mx,
+)
+from omlx.patches.qwen35_oq_a8 import _config_for as _oq_a8_config_for
+from omlx.patches.qwen35_oq_a8 import oq_a8_linear
+
+
+def _linear_prefill(linear: nn.Module, x: mx.array) -> mx.array:
+    return oq_a8_linear(linear, x) if x.ndim >= 2 and x.shape[-2] >= 128 else linear(x)
+
+
 class ClampedReLU2FeedForward(nn.Module):
     """Non-gated feed-forward network with tanh-clamped squared ReLU."""
 
@@ -68,21 +73,9 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
-
-
-def _is_mxfp4_switch(layer: nn.Module, width: int, rows: int) -> bool:
-    return (
-        type(layer) is QuantizedSwitchLinear
-        and layer.mode == "mxfp4"
-        and layer.bits == 4
-        and layer.group_size == 32
-        and layer.weight.shape[1:] == (rows, width // 8)
-        and layer.scales.shape == (layer.weight.shape[0], rows, width // 32)
-        and layer.scales.dtype == mx.uint8
-        and layer.weight.dtype == mx.uint32
-        and "bias" not in layer
-    )
+        return _linear_prefill(
+            self.w2, clamped_relu2(_linear_prefill(self.w1, x), self.clamp_scale)
+        )
 
 
 class SwitchClampedReLU2MLP(nn.Module):
@@ -107,55 +100,65 @@ class SwitchClampedReLU2MLP(nn.Module):
         scores: mx.array | None = None,
         weighted_sum: bool = False,
     ) -> mx.array:
+        x = mx.expand_dims(x, (-2, -3))
         w = self.w1
         fused = (
             not self.training
-            and x.ndim == 3
+            and x.ndim == 5
             and x.shape[0] == 1
-            and 1 <= x.shape[1] <= 8
-            and x.shape[2] == 768
+            and 1 <= x.shape[1] <= 6
+            and x.shape[2:] == (1, 1, 768)
             and x.dtype == mx.bfloat16
             and indices.shape == (*x.shape[:2], 10)
-            and _is_mxfp4_switch(w, 768, 4096)
+            and type(w) is QuantizedSwitchLinear
+            and w.mode == "mxfp4"
+            and w.bits == 4
+            and w.group_size == 32
+            and w.weight.shape[1:] == (4096, 96)
+            and w.scales.shape == (w.weight.shape[0], 4096, 24)
+            and w.scales.dtype == mx.uint8
+            and w.weight.dtype == mx.uint32
+            and "bias" not in w
             and mx.default_device() == mx.gpu
             and is_nax_available()
         )
-        verify = (
-            fused
-            and weighted_sum
-            and x.shape[1] in (2, 3, 4, 7, 8)
-            and indices.dtype == mx.uint32
-            and scores.dtype == mx.float32
-            and scores.shape == indices.shape
-            and _is_mxfp4_switch(self.w2, 4096, 768)
-            and not is_row_exact_armed()
-        )
-        if verify and x.shape[1] <= 4:
-            peers = expert_pairs(indices)
-            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale, peers)
-            return mxfp4_paired_down(
-                h, self.w2.weight, self.w2.scales, indices, scores, peers
-            )
-        if (
-            verify
-            and indices.size >= 64
-            and indices.size < 4 * w.num_experts
-            and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
-        ):
-            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
-            y = self.w2(h, indices).reshape(indices.size, 1, 768)
-            return quant_fast.moe_weighted_sum(
-                y, mx.arange(indices.size, dtype=mx.uint32), scores
-            )
-        x = mx.expand_dims(x, (-2, -3))
-        fused = fused and x.shape[1] <= 6
         do_sort = not fused and (indices.size >= 64 or indices.shape[-2] > 2)
         idx = indices
         inv_order = None
         h = None
+        h_activated = False
+        a8_w2 = False
         if do_sort:
             x_tok, row_map, idx, inv_order = sort_routes(x, indices)
-            if type(w) is QuantizedSwitchLinear:
+            a8_cfg = _oq_a8_config_for(self) if type(w) is QuantizedSwitchLinear else None
+            if a8_cfg is not None and x_tok.shape[0] >= a8_cfg.min_tokens:
+                if w.mode == "affine":
+                    h = sorted_gather_qmm_a8(
+                        x_tok,
+                        w.weight,
+                        w.scales,
+                        w.get("biases"),
+                        idx,
+                        row_map,
+                        group_size=w.group_size,
+                        bits=w.bits,
+                        mode=w.mode,
+                        clamp_relu2_scale=self.clamp_scale,
+                    )
+                elif w.mode == "mxfp4":
+                    h = sorted_gather_qmm_a8_mx(
+                        x_tok,
+                        w.weight,
+                        w.scales,
+                        idx,
+                        row_map,
+                        fmt=_FMT_MXFP4,
+                        clamp_relu2_scale=self.clamp_scale,
+                    )
+                if h is not None:
+                    h_activated = True
+                    a8_w2 = True
+            if h is None and type(w) is QuantizedSwitchLinear:
                 h = sorted_gather_qmm_rows(
                     x_tok,
                     row_map,
@@ -173,8 +176,37 @@ class SwitchClampedReLU2MLP(nn.Module):
         else:
             if h is None:
                 h = w(x, idx, sorted_indices=do_sort)
-            h = clamped_relu2(h, self.clamp_scale)
-        y = self.w2(h, idx, sorted_indices=do_sort)
+            if not h_activated:
+                h = clamped_relu2(h, self.clamp_scale)
+        y = None
+        w2 = self.w2
+        if do_sort and a8_w2 and type(w2) is QuantizedSwitchLinear:
+            seq = mx.arange(idx.size, dtype=mx.uint32)
+            if w2.mode == "affine":
+                y = sorted_gather_qmm_a8(
+                    h,
+                    w2.weight,
+                    w2.scales,
+                    w2.get("biases"),
+                    idx,
+                    seq,
+                    group_size=w2.group_size,
+                    bits=w2.bits,
+                    mode=w2.mode,
+                    group_scales=True,
+                )
+            elif w2.mode == "mxfp4":
+                y = sorted_gather_qmm_a8_mx(
+                    h,
+                    w2.weight,
+                    w2.scales,
+                    idx,
+                    seq,
+                    fmt=_FMT_MXFP4,
+                    group_scales=True,
+                )
+        if y is None:
+            y = w2(h, idx, sorted_indices=do_sort)
         if do_sort:
             if (
                 weighted_sum
@@ -296,10 +328,12 @@ class MistralLatentMoE(nn.Module):
 
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
-        routed_in = self.routed_expert_down_proj(shortcut_input)
+        routed_in = _linear_prefill(self.routed_expert_down_proj, shortcut_input)
         routed_out = self.switch_mlp(
             routed_in, inds, scores=weights, weighted_sum=True
         )
-        routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
+        routed_out = _linear_prefill(
+            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
+        )
         shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out

@@ -780,6 +780,7 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+_MISTRAL5_PREFILL_STEP = 4096
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -2645,6 +2646,7 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
+        self._mistral5_prefill_step = self._detect_mistral5_prefill_step()
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3689,7 +3691,11 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
-            arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
+            arrays_floor=max(
+                self._qwen35_prefill_floor,
+                self._qwen4_wide_prefill_step,
+                getattr(self, "_mistral5_prefill_step", 0),
+            ),
         )
         if block_size != self.config.paged_cache_block_size:
             logger.info(
@@ -3812,6 +3818,24 @@ class Scheduler:
                 return _QWEN4_WIDE_PREFILL_STEP
         except Exception:
             logger.debug("qwen4 wide prefill probe failed", exc_info=True)
+        return 0
+
+    def _detect_mistral5_prefill_step(self) -> int:
+        """Return the wider prefill step for Mistral Large 5 MoE (0 otherwise)."""
+        try:
+            model_type = str(getattr(self.model, "model_type", "") or "")
+            if not model_type:
+                model_type = str(
+                    getattr(getattr(self.model, "config", None), "model_type", "") or ""
+                )
+            if model_type != "mistral_large5":
+                return 0
+            from .settings import get_system_memory
+
+            if get_system_memory() >= 48 * 1024**3:
+                return _MISTRAL5_PREFILL_STEP
+        except Exception:
+            logger.debug("mistral_large5 prefill step probe failed", exc_info=True)
         return 0
 
     def _qwen4_ple_gathers_ahead(self) -> bool:
@@ -7213,6 +7237,13 @@ class Scheduler:
                 if getattr(self, "block_aware_cache", None) is None:
                     # No block clamp runs; end on the grid that cache-ON uses.
                     size = wide - processed_tokens % wide
+            m5_step = getattr(self, "_mistral5_prefill_step", 0)
+            if m5_step:
+                # No PLE gather-ahead on mistral_large5, so widen chunk 0 too
+                # to read all 512 routed experts once at T<=4096.
+                size = max(size, m5_step)
+                if getattr(self, "block_aware_cache", None) is None:
+                    size = m5_step - processed_tokens % m5_step
             return size
         from .patches.minimax_m3.generate_patch import (
             _prefill_step_size_for_progress as _minimax_prefill_step_size,

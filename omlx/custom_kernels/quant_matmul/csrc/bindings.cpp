@@ -604,6 +604,7 @@ NB_MODULE(_ext, m) {
       &omlx::quant_matmul::oq_a8_quantize,
       "x"_a,
       "act_mode"_a = 0,
+      "group_size"_a = 64,
       "stream"_a = nb::none());
   m.def(
       "oq_a8_qmm_t",
@@ -618,6 +619,7 @@ NB_MODULE(_ext, m) {
       "act_mode"_a = 0,
       "variant"_a = 800,
       "packed"_a = false,
+      "group_size"_a = 64,
       "stream"_a = nb::none());
   m.def(
       "oq_a8_decode_weights",

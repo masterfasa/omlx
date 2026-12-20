@@ -104,8 +104,8 @@ class Attention(nn.Module):
         self.n_heads = args.num_attention_heads
         self.n_kv_heads = args.num_key_value_heads
         self.head_dim = args.head_dim
-        self.scale = self.head_dim**-0.5
         self.qk_scale_factor = args.qk_scale_factor
+        self.scale = (self.head_dim**-0.5) * self.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
 
@@ -149,11 +149,7 @@ class Attention(nn.Module):
         keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
         values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
-        queries = queries.transpose(0, 2, 1, 3)
+        queries = self.qk_norm(queries).transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 

@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 _SOURCE = """
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
-    constexpr int GROUPS = K / 64;
-    constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per group
+    constexpr int GROUPS = K / GS;
+    constexpr int SUB_GROUPS = GS / 64;
+    constexpr int WORDS = (2 * BITS + 3) / 4;   // uint32 words per lane per 64-code sub-group
     constexpr uint MASK = (1u << BITS) - 1u;
 
     const int M = x_shape[0];
@@ -86,81 +87,91 @@ _SOURCE = """
     }
 
     for (int g = sg; g < GROUPS; g += S) {
-        uint wv[2][2][WORDS];
         float s[2][2];
         float b[2][2];
         OMLX_NAX_UNROLL
         for (int f = 0; f < 2; ++f) {
             OMLX_NAX_UNROLL
             for (int i = 0; i < 2; ++i) {
-                const device uchar* p = wrow[f][i] + (PACKED ? g * TILE_N * 32 : g * 8 * BITS);
-                if (BITS == 4) {
-                    const uint2 v = *(const device uint2*)p;
-                    wv[f][i][0] = v.x;
-                    wv[f][i][1] = v.y;
-                } else if (BITS == 8) {
-                    const uint4 v = *(const device uint4*)p;
-                    wv[f][i][0] = v.x;
-                    wv[f][i][1] = v.y;
-                    wv[f][i][2] = v.z;
-                    wv[f][i][3] = v.w;
-                } else if (BITS == 6) {
-                    OMLX_NAX_UNROLL
-                    for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
-                } else {
-                    // 5-bit: 10 bytes at an even offset.
-                    const device ushort* hp = (const device ushort*)p;
-                    OMLX_NAX_UNROLL
-                    for (int h = 0; h < WORDS; ++h) {
-                        const uint lo = hp[2 * h];
-                        const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
-                        wv[f][i][h] = lo | (hi << 16);
-                    }
-                }
                 const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
                 s[f][i] = float(srow[f][i][at]);
                 b[f][i] = float(brow[f][i][at]);
             }
         }
         OMLX_NAX_UNROLL
-        for (int j = 0; j < 4; ++j) {
-            Frag::dtype_frag_t<T> A[RF];
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                OMLX_NAX_UNROLL
-                for (int i = 0; i < 2; ++i) {
-                    const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j);
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) {
-                        A[t][4 * i + c] = xv[c];
-                    }
-                }
-            }
-            Frag::dtype_frag_t<T> B[2];
+        for (int sub = 0; sub < SUB_GROUPS; ++sub) {
+            const int sub_g = g * SUB_GROUPS + sub;
+            uint wv[2][2][WORDS];
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f) {
                 OMLX_NAX_UNROLL
                 for (int i = 0; i < 2; ++i) {
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) {
-                        // Code 4 j + c of the lane's 16 starts at bit BITS * (4 j + c).
-                        const int bit = BITS * (4 * j + c);
-                        const int word = bit >> 5;
-                        const int sh = bit & 31;
-                        uint v = wv[f][i][word] >> sh;
-                        if (sh + BITS > 32) {
-                            v |= wv[f][i][word + 1] << (32 - sh);
+                    const device uchar* p = wrow[f][i] + (PACKED ? sub_g * TILE_N * 32 : sub_g * 8 * BITS);
+                    if (BITS == 4) {
+                        const uint2 v = *(const device uint2*)p;
+                        wv[f][i][0] = v.x;
+                        wv[f][i][1] = v.y;
+                    } else if (BITS == 8) {
+                        const uint4 v = *(const device uint4*)p;
+                        wv[f][i][0] = v.x;
+                        wv[f][i][1] = v.y;
+                        wv[f][i][2] = v.z;
+                        wv[f][i][3] = v.w;
+                    } else if (BITS == 6) {
+                        OMLX_NAX_UNROLL
+                        for (int h = 0; h < WORDS; ++h) wv[f][i][h] = ((const device uint*)p)[h];
+                    } else {
+                        // 5-bit: 10 bytes at an even offset.
+                        const device ushort* hp = (const device ushort*)p;
+                        OMLX_NAX_UNROLL
+                        for (int h = 0; h < WORDS; ++h) {
+                            const uint lo = hp[2 * h];
+                            const uint hi = (2 * h + 1 < BITS) ? uint(hp[2 * h + 1]) : 0u;
+                            wv[f][i][h] = lo | (hi << 16);
                         }
-                        const float q = float(v & MASK);
-                        B[f][4 * i + c] = static_cast<T>(fma(s[f][i], q, b[f][i]));
                     }
                 }
             }
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                Frag::mma(
-                    acc[t][0], acc[t][1], A[t], metal::false_type{},
-                    B[0], B[1], metal::true_type{});
+            for (int j = 0; j < 4; ++j) {
+                Frag::dtype_frag_t<T> A[RF];
+                OMLX_NAX_UNROLL
+                for (int t = 0; t < RF; ++t) {
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * sub_g + 4 * j);
+                        OMLX_NAX_UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            A[t][4 * i + c] = xv[c];
+                        }
+                    }
+                }
+                Frag::dtype_frag_t<T> B[2];
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f) {
+                    OMLX_NAX_UNROLL
+                    for (int i = 0; i < 2; ++i) {
+                        OMLX_NAX_UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            // Code 4 j + c of the lane's 16 starts at bit BITS * (4 j + c).
+                            const int bit = BITS * (4 * j + c);
+                            const int word = bit >> 5;
+                            const int sh = bit & 31;
+                            uint v = wv[f][i][word] >> sh;
+                            if (sh + BITS > 32) {
+                                v |= wv[f][i][word + 1] << (32 - sh);
+                            }
+                            const float q = float(v & MASK);
+                            B[f][4 * i + c] = static_cast<T>(fma(s[f][i], q, b[f][i]));
+                        }
+                    }
+                }
+                OMLX_NAX_UNROLL
+                for (int t = 0; t < RF; ++t) {
+                    Frag::mma(
+                        acc[t][0], acc[t][1], A[t], metal::false_type{},
+                        B[0], B[1], metal::true_type{});
+                }
             }
         }
     }
@@ -270,10 +281,15 @@ def skinny_qmm(
     N: int,
     *,
     bits: int,
+    group_size: int = 64,
     packed: bool = False,
     tile_n: int = 128,
 ) -> mx.array:
-    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype."""
+    """``x2`` (M, K) times affine group-64/128 weights (N, K) -> (M, N) in x2's dtype."""
+    if group_size not in (64, 128):
+        raise ValueError(f"Unsupported group_size {group_size} (expected 64 or 128)")
+    if packed and group_size != 64:
+        raise ValueError("Packed skinny_qmm requires group_size=64")
     M = int(x2.shape[0])
     s = split(N)
     (y,) = _kernel()(
@@ -283,6 +299,7 @@ def skinny_qmm(
             ("K", K),
             ("N", N),
             ("BITS", bits),
+            ("GS", int(group_size)),
             ("PACKED", int(packed)),
             ("TILE_N", tile_n),
             ("RF", -(-M // 16)),

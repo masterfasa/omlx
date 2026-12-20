@@ -4319,10 +4319,15 @@ def _submit_zero_token(gen_batch: Any, token_1d: Any) -> tuple:
     out = gen_batch.model(token_1d[None, :], cache=gen_batch.prompt_cache)
     logits = getattr(out, "logits", out)
     rows = logits[0]
-    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)
     if _is_greedy(gen_batch):
+        combined_lp = (
+            rows
+            if getattr(gen_batch, "_omlx_skip_logprobs", False)
+            else rows - mx.logsumexp(rows, axis=-1, keepdims=True)
+        )
         step_tok = _ensure_uint32(mx.argmax(rows[:1], axis=-1).reshape(1))
     else:
+        combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)
         step_tok = _ensure_uint32(
             _resolve_sampler(gen_batch)(combined_lp[:1]).reshape(1)
         )
@@ -5218,7 +5223,10 @@ def _run_verify_cycle_chain(
             # predict rejected drafts and are re-verified next cycle.
             row_snaps[j] = _snap_snapshotable(verify_procs)
         rows = mx.stack(applied)
-    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
+    if is_greedy and getattr(gen_batch, "_omlx_skip_logprobs", False):
+        combined_lp = rows  # (k+1, V) — greedy argmax uses raw rows; logprobs unused
+    else:
+        combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
     # A block drafter can start the next block on the GPU while the host
     # settles this cycle; plain single-row cycles only.
     can_predraft = (

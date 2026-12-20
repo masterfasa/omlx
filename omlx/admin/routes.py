@@ -2752,7 +2752,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 )
         text_only_size = model_info.get("text_only_size") or 0
         vision_encoder_bytes = 0
-        if text_only_size and model_info.get("config_model_type") == "mistral_large5":
+        if text_only_size and model_info.get("config_model_type") in (
+            "mistral_large5",
+            "muse_glimmer",
+        ):
             vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
