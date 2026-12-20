@@ -202,8 +202,9 @@ def _get_gdp_kernel(
 
 _GDP_TOKEN_BLOCK = 8
 _GDP_ROWS_PER_GROUP = 16
-# Metal: an M2 Max GPU core holds three of these groups; more run a second full wave.
-_GDP_WY_GROUPS_PER_CORE = 3
+# Metal: 20c M5 Pro holds 96 groups (24*4) at 5 groups/core; keeping <= 3 forced
+# slow scalar ml5_gdp_recur8 on every prefill and MTP verify.
+_GDP_WY_GROUPS_PER_CORE = 5
 
 
 def _gdp_wy_source(h_steps: int, return_all_states: bool) -> str:

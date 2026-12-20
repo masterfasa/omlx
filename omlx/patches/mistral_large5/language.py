@@ -346,6 +346,70 @@ class LanguageModel(nn.Module):
             return head(h)
         return self.model.embed_tokens.as_linear(h)
 
+    def _get_draft_lm_head(self):
+        """Build a cached draft-only affine4 g64 shadow of an affine8 lm_head.
+
+        Target verification stays on lossless self.lm_head; MTP drafting reads
+        453 MB instead of 856 MB per step (92.9% of draft bytes).
+        """
+        cached = self.__dict__.get("_draft_lm_head_q4")
+        if cached is not None:
+            return cached
+        head = self.lm_head
+        if (
+            head is None
+            or type(head) is not nn.QuantizedLinear
+            or head.mode != "affine"
+            or head.bits != 8
+            or head.group_size != 64
+            or "bias" in head
+        ):
+            object.__setattr__(self, "_draft_lm_head_q4", False)
+            return False
+        chunk = 32768
+        n_rows = head.weight.shape[0]
+        ws, ss, bs = [], [], []
+        for s0 in range(0, n_rows, chunk):
+            e0 = min(n_rows, s0 + chunk)
+            dense = mx.dequantize(
+                head.weight[s0:e0],
+                head.scales[s0:e0],
+                head.biases[s0:e0],
+                group_size=64,
+                bits=8,
+                mode="affine",
+            )
+            w4, s4, b4 = mx.quantize(dense, group_size=64, bits=4, mode="affine")
+            mx.eval(w4, s4, b4)
+            ws.append(w4)
+            ss.append(s4)
+            bs.append(b4)
+        packed = (
+            mx.concatenate(ws, axis=0),
+            mx.concatenate(ss, axis=0),
+            mx.concatenate(bs, axis=0),
+        )
+        mx.eval(*packed)
+        object.__setattr__(self, "_draft_lm_head_q4", packed)
+        return packed
+
+    def _project_draft_logits(self, h: mx.array) -> mx.array:
+        packed = self._get_draft_lm_head()
+        if packed is False:
+            return self._project_logits(h)
+        w4, s4, b4 = packed
+        logits = mx.quantized_matmul(
+            h.astype(mx.bfloat16),
+            w4,
+            scales=s4,
+            biases=b4,
+            transpose=True,
+            group_size=64,
+            bits=4,
+            mode="affine",
+        )
+        return logits.astype(mx.float32) if self.unemb_logits_in_fp32 else logits
+
     def mtp_forward(
         self,
         h: mx.array,
@@ -354,7 +418,7 @@ class LanguageModel(nn.Module):
         return_hidden: bool = False,
         logits_keep: int = 0,
     ) -> Any:
-        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        """Run one sequential MTP draft step and project logits via draft lm_head shadow."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
         inputs_embeds = self.model.embed_tokens(input_ids)
@@ -364,7 +428,7 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_logits(logits_src)
+        logits = self._project_draft_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
 
     def rollback_speculative_cache(
