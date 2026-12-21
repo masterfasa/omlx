@@ -201,7 +201,9 @@ def _get_gdp_kernel(
 _GDP_TOKEN_BLOCK = 8
 _GDP_ROWS_PER_GROUP = 16
 # Metal: an M2 Max GPU core holds three of these groups; more run a second full wave.
-_GDP_WY_GROUPS_PER_CORE = 3
+# On 20-core M5 Pro, groups = 1 * 48 * 2 = 96; allow up to 5 groups/core (100) so
+# vectorized WY recurrence runs instead of falling back to scalar ml5_gdp_recur8.
+_GDP_WY_GROUPS_PER_CORE = 5
 
 
 def _gdp_wy_source(h_steps: int, return_all_states: bool) -> str:

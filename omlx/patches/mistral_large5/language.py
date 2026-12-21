@@ -2,6 +2,7 @@
 """Mistral Large 5 (NemoChonk) language decoder model with sequential MTP support."""
 
 import logging
+import os
 import weakref
 from typing import Any
 
@@ -346,6 +347,87 @@ class LanguageModel(nn.Module):
             return head(h)
         return self.model.embed_tokens.as_linear(h)
 
+    def _get_draft_lm_head_shadow(self):
+        """Build a lossless draft-only 4-bit (or 3-bit) shadow of an 8-bit lm_head.
+
+        Target verification still uses exact affine8 `_project_logits`, so output
+        tokens remain mathematically lossless while halving MTP draft bandwidth
+        (855.6 MB -> 427.8 MB per draft step). Controlled by OMLX_ML5_DRAFT_LM_HEAD_BITS
+        (default 4; set 0 or 8 to disable).
+        """
+        cached = getattr(self, "_draft_lm_head_shadow", False)
+        if cached is not False:
+            return cached
+        raw_bits = os.environ.get("OMLX_ML5_DRAFT_LM_HEAD_BITS", "4").strip()
+        try:
+            draft_bits = int(raw_bits)
+        except ValueError:
+            draft_bits = 4
+        head = self.lm_head
+        if (
+            draft_bits not in (3, 4)
+            or head is None
+            or type(head) is not nn.QuantizedLinear
+            or getattr(head, "mode", None) != "affine"
+            or getattr(head, "bits", None) != 8
+            or "bias" in head
+        ):
+            object.__setattr__(self, "_draft_lm_head_shadow", None)
+            return None
+        gs = int(head.group_size)
+        vocab_rows = int(head.weight.shape[0])
+        chunk_rows = 8192
+        ws, ss, bs = [], [], []
+        for start in range(0, vocab_rows, chunk_rows):
+            end = min(start + chunk_rows, vocab_rows)
+            dq = mx.dequantize(
+                head.weight[start:end],
+                head.scales[start:end],
+                head.biases[start:end],
+                group_size=gs,
+                bits=8,
+                mode="affine",
+            )
+            qw, qs, qb = mx.quantize(dq, group_size=gs, bits=draft_bits, mode="affine")
+            mx.eval(qw, qs, qb)
+            ws.append(qw)
+            ss.append(qs)
+            bs.append(qb)
+        shadow = (
+            mx.concatenate(ws, axis=0),
+            mx.concatenate(ss, axis=0),
+            mx.concatenate(bs, axis=0),
+            gs,
+            draft_bits,
+        )
+        mx.eval(shadow[0], shadow[1], shadow[2])
+        object.__setattr__(self, "_draft_lm_head_shadow", shadow)
+        logger.info(
+            "mistral_large5: built %d-bit draft lm_head shadow (%d rows, gs=%d)",
+            draft_bits,
+            vocab_rows,
+            gs,
+        )
+        return shadow
+
+    def _draft_project_logits(self, h: mx.array) -> mx.array:
+        shadow = self._get_draft_lm_head_shadow()
+        if shadow is not None:
+            dw, ds, db, gs, draft_bits = shadow
+            inp = h.astype(ds.dtype) if h.dtype != ds.dtype else h
+            logits = mx.quantized_matmul(
+                inp,
+                dw,
+                scales=ds,
+                biases=db,
+                transpose=True,
+                group_size=gs,
+                bits=draft_bits,
+                mode="affine",
+            )
+            return logits.astype(mx.float32) if self.unemb_logits_in_fp32 else logits
+        return self._project_logits(h)
+
     def mtp_forward(
         self,
         h: mx.array,
@@ -354,7 +436,7 @@ class LanguageModel(nn.Module):
         return_hidden: bool = False,
         logits_keep: int = 0,
     ) -> Any:
-        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        """Run one sequential MTP draft step and project logits via draft lm_head shadow."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
         inputs_embeds = self.model.embed_tokens(input_ids)
@@ -364,7 +446,7 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_logits(logits_src)
+        logits = self._draft_project_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
 
     def rollback_speculative_cache(
