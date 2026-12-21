@@ -149,11 +149,7 @@ class Attention(nn.Module):
         keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
         values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
-        queries = queries.transpose(0, 2, 1, 3)
+        queries = self.qk_norm(queries).transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
@@ -170,7 +166,7 @@ class Attention(nn.Module):
             keys,
             values,
             cache=cache,
-            scale=self.scale,
+            scale=self.scale * self.qk_scale_factor,
             mask=mask,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
@@ -280,11 +276,14 @@ class LanguageModel(nn.Module):
         inputs: Optional[mx.array] = None,
         cache=None,
         inputs_embeds: Optional[mx.array] = None,
+        skip_logits: bool = False,
         **kwargs,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
         hidden_states = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        if skip_logits:
+            return LanguageModelOutput(logits=hidden_states[:, :0, :])
         logits = self.lm_head(hidden_states) * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap

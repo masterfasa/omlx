@@ -113,10 +113,14 @@ class Model(nn.Module):
         embeddings = self.get_input_embeddings(
             input_ids=input_ids, pixel_values=pixel_values, **kwargs
         )
+        lm_kwargs = {}
+        if "skip_logits" in kwargs:
+            lm_kwargs["skip_logits"] = kwargs["skip_logits"]
         return self.language_model(
             input_ids,
             cache=cache,
             inputs_embeds=embeddings.inputs_embeds,
+            **lm_kwargs,
         )
 
     @property
